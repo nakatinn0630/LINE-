@@ -706,15 +706,18 @@ export class FakeForm {
   }
 
   setCollectEmail(collect: boolean): this {
+    if (this.app.failOptionalSetters) throw new Error('This operation is not supported.');
     this.collectEmail = collect;
     return this;
   }
 
   setAllowResponseEdits(_enabled: boolean): this {
+    if (this.app.failOptionalSetters) throw new Error('This operation is not supported.');
     return this;
   }
 
   setShowLinkToRespondAgain(_enabled: boolean): this {
+    if (this.app.failOptionalSetters) throw new Error('This operation is not supported.');
     return this;
   }
 
@@ -832,6 +835,10 @@ export class FakeFormApp {
   readonly ItemType = ITEM_TYPES;
   readonly forms: Record<string, FakeForm> = {};
   failSubmits = 0;
+  /** true にすると、公開状態を指定した作成（引数 2 つ）を例外にする。 */
+  rejectPublishArgument = false;
+  /** true にすると、補助的な設定（メール収集の設定など）を例外にする。 */
+  failOptionalSetters = false;
   private counter = 0;
   private responseCounter = 0;
 
@@ -844,6 +851,7 @@ export class FakeFormApp {
 
   create(title: string, isPublished?: boolean): FakeForm {
     if (typeof title !== 'string' || title === '') throw new Error('Invalid argument: title');
+    if (isPublished !== undefined && this.rejectPublishArgument) throw new Error('The parameters (String,Boolean) don\'t match the method signature for FormApp.create.');
     this.counter += 1;
     // 公開状態を指定しない作成は「未公開」とする（指定しなくても動く、という前提を置かないため）
     const form = new FakeForm(this, 'form-id-' + this.counter, title, isPublished === true);
@@ -915,8 +923,8 @@ export interface GasWorld {
   lock: { busy: boolean };
   /** Apps Script のグローバル関数を呼ぶ。 */
   call(name: string, ...args: unknown[]): unknown;
-  /** Webhook を届ける（key を省くと正しい鍵を付ける）。返り値は doPost の戻り値。 */
-  post(body: string, key?: string): { kind: string; content: string };
+  /** Webhook を届ける（key を省くと正しい鍵を付ける）。返り値は doPost の戻り値（何も返さない設定では undefined）。 */
+  post(body: string, key?: string): { kind: string; content: string } | undefined;
   /** スプレッドシート（setup のあとで使える）。 */
   book(): FakeSpreadsheet;
   /** 会話を進めるドライバ（Webhook は doPost へ届く）。 */
@@ -1083,7 +1091,7 @@ export function loadBundle(startLocal = '2026-11-28T10:00:00'): GasWorld {
     return (fn as (...a: unknown[]) => unknown)(...args);
   };
 
-  const post = (body: string, key?: string): { kind: string; content: string } => {
+  const post = (body: string, key?: string): { kind: string; content: string } | undefined => {
     const k = key === undefined ? (props.WEBHOOK_KEY ?? '') : key;
     const event = {
       queryString: k === '' ? null : 'key=' + k,
@@ -1096,7 +1104,7 @@ export function loadBundle(startLocal = '2026-11-28T10:00:00'): GasWorld {
     // ウェブアプリとして実行されている間は、開いているスプレッドシートや画面を使えない
     sheets.webAppContext = true;
     try {
-      return call('doPost', event) as { kind: string; content: string };
+      return call('doPost', event) as { kind: string; content: string } | undefined;
     } finally {
       sheets.webAppContext = false;
     }

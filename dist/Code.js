@@ -3928,19 +3928,36 @@ var LineAttendance = (() => {
         console.warn("フォームの公開状態を確認できませんでした: " + String(err));
       }
     }
+    /** 公開状態でフォームを作る。公開状態を指定する作り方に失敗したら、指定なしで作ってから公開する。 */
+    createPublished(title) {
+      try {
+        return FormApp.create(title, true);
+      } catch (err) {
+        console.warn("公開状態を指定したフォームの作成に失敗したため、指定なしで作成します: " + String(err));
+        return FormApp.create(title);
+      }
+    }
+    optional(what, fn) {
+      try {
+        fn();
+      } catch (err) {
+        console.warn("フォームの設定（" + what + "）を変更できませんでした: " + String(err));
+      }
+    }
     ensureForm(spec, existingFormId) {
       var _a;
       let form;
       if (existingFormId !== "") {
         form = this.open(existingFormId);
       } else {
-        form = FormApp.create(spec.title, true);
+        form = this.createPublished(spec.title);
         this.opened[form.getId()] = form;
-        form.setDescription(spec.description);
-        form.setConfirmationMessage(spec.confirmationMessage);
-        form.setCollectEmail(false);
-        form.setAllowResponseEdits(false);
-        form.setShowLinkToRespondAgain(false);
+        const created = form;
+        this.optional("説明", () => created.setDescription(spec.description));
+        this.optional("確認メッセージ", () => created.setConfirmationMessage(spec.confirmationMessage));
+        this.optional("メールアドレスの収集", () => created.setCollectEmail(false));
+        this.optional("回答の編集", () => created.setAllowResponseEdits(false));
+        this.optional("別の回答を送信のリンク", () => created.setShowLinkToRespondAgain(false));
         this.publish(form);
       }
       let items = form.getItems();
@@ -4487,7 +4504,9 @@ var LineAttendance = (() => {
     accessToken: "LINE_CHANNEL_ACCESS_TOKEN",
     webhookKey: "WEBHOOK_KEY",
     memberKeySecret: "MEMBER_KEY_SECRET",
-    webAppUrl: "WEB_APP_URL"
+    webAppUrl: "WEB_APP_URL",
+    /** Webhook への応答の返し方。"html"（既定）または "none"。 */
+    webhookResponse: "WEBHOOK_RESPONSE"
   };
   var MENU_NAME = "LINE出欠";
   function readProps() {
@@ -4546,20 +4565,22 @@ var LineAttendance = (() => {
     }
     return err instanceof Error ? err.message : String(err);
   }
-  function webhookResponse() {
-    return HtmlService.createHtmlOutput("OK");
+  function webhookResponse(mode) {
+    return mode === "none" ? void 0 : HtmlService.createHtmlOutput("OK");
   }
   function doPost(e) {
     var _a;
     const started = (/* @__PURE__ */ new Date()).getTime();
     let runtime = null;
+    let mode = "html";
     try {
       const props = readProps();
+      if (props[PROP.webhookResponse] === "none") mode = "none";
       const expected = (_a = props[PROP.webhookKey]) != null ? _a : "";
       const given = e && e.parameter && typeof e.parameter.key === "string" ? e.parameter.key : "";
       if (expected === "" || !safeEqual2(expected, given)) {
         console.warn("Webhook の鍵が一致しないリクエストを無視しました。");
-        return webhookResponse();
+        return webhookResponse(mode);
       }
       const body = e && e.postData && typeof e.postData.contents === "string" ? e.postData.contents : "";
       runtime = buildRuntime(props);
@@ -4572,7 +4593,7 @@ var LineAttendance = (() => {
     } finally {
       if (runtime) runtime.logs.flush();
     }
-    return webhookResponse();
+    return webhookResponse(mode);
   }
   function doGet() {
     return HtmlService.createHtmlOutput(
@@ -4709,21 +4730,40 @@ var LineAttendance = (() => {
   function webhookUrlWithKey(webAppUrl, key) {
     return webAppUrl + "?key=" + encodeURIComponent(key);
   }
+  function verifyWebhook(client, url) {
+    const store = PropertiesService.getScriptProperties();
+    const original = store.getProperty(PROP.webhookResponse) === "none" ? "none" : "html";
+    const modes = original === "html" ? ["html", "none"] : ["none", "html"];
+    const lines = [];
+    let lastFailure = "";
+    for (const mode of modes) {
+      store.setProperty(PROP.webhookResponse, mode);
+      for (let attempt = 0; attempt < 2; attempt++) {
+        const test = client.testWebhookEndpoint(url);
+        if (test.success) {
+          lines.push("疎通確認: 成功（ステータス " + test.statusCode + "）");
+          if (mode !== original) {
+            lines.push("応答の返し方を「" + mode + "」に切り替えました（「" + original + "」では LINE から 200 に見えなかったため）。");
+          }
+          return lines;
+        }
+        lastFailure = "ステータス " + test.statusCode + " / " + test.reason + " " + test.detail;
+      }
+    }
+    store.setProperty(PROP.webhookResponse, original);
+    lines.push("疎通確認: 失敗（" + lastFailure + "）");
+    lines.push("ウェブアプリのデプロイ設定が「次のユーザーとして実行: 自分」「アクセスできるユーザー: 全員」になっているか確認してください。");
+    lines.push("コードを更新した場合は、「デプロイを管理」で既存のデプロイを新しいバージョンに更新してください。");
+    return lines;
+  }
   function applyWebhook(runtime, webAppUrl, key) {
     const client = lineClient(runtime);
     const url = webhookUrlWithKey(webAppUrl, key);
-    const lines = [];
+    let lines = [];
     client.setWebhookEndpoint(url);
     lines.push("LINE に Webhook URL を設定しました。");
     try {
-      const test = client.testWebhookEndpoint(url);
-      if (test.success) {
-        lines.push("疎通確認: 成功（ステータス " + test.statusCode + "）");
-      } else {
-        lines.push("疎通確認: 失敗（ステータス " + test.statusCode + " / " + test.reason + " " + test.detail + "）");
-        lines.push("ウェブアプリのデプロイ設定が「次のユーザーとして実行: 自分」「アクセスできるユーザー: 全員」になっているか確認してください。");
-        lines.push("しばらく使っていなかった直後は起動に時間がかかり、1 回目だけ失敗することがあります。その場合はもう一度お試しください。");
-      }
+      lines = lines.concat(verifyWebhook(client, url));
     } catch (err) {
       lines.push("疎通確認を実行できませんでした: " + errorText(err));
     }

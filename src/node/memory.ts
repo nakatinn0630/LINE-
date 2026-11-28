@@ -287,6 +287,8 @@ export class FakeLine implements HttpClient {
   webhookEndpoint = '';
   /** true にすると Flex Message を 400 で拒否する（カード表示が使えない状況の再現）。 */
   rejectFlex = false;
+  /** Webhook の疎通確認で、LINE が Webhook URL を呼んだときに得る結果（未設定なら常に 200）。 */
+  webhookTest: ((endpoint: string) => { statusCode: number; reason: string }) | null = null;
   /** 指定したパスへの次のリクエストを、このステータスで失敗させる。 */
   failNext: Record<string, number[]> = {};
   accessToken = 'test-token';
@@ -342,7 +344,13 @@ export class FakeLine implements HttpClient {
       return { status: 200, body: '{}' };
     }
     if (req.method === 'POST' && path === '/v2/bot/channel/webhook/test') {
-      return { status: 200, body: JSON.stringify({ success: true, timestamp: '2026-11-28T00:00:00Z', statusCode: 200, reason: 'OK', detail: '200' }) };
+      const endpoint = String((JSON.parse(req.body ?? '{}') as { endpoint?: string }).endpoint ?? this.webhookEndpoint);
+      const result = this.webhookTest ? this.webhookTest(endpoint) : { statusCode: 200, reason: 'OK' };
+      const success = result.statusCode >= 200 && result.statusCode < 300;
+      return {
+        status: 200,
+        body: JSON.stringify({ success, timestamp: '2026-11-28T00:00:00Z', statusCode: result.statusCode, reason: result.reason, detail: String(result.statusCode) }),
+      };
     }
     return { status: 404, body: '{"message":"Not found"}' };
   }

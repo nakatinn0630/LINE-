@@ -485,6 +485,18 @@ describe('スプレッドシートと Google フォームを使った一連の�
     expect(d.say(ADMIN, '集計')).toContain('▼欠席 0名');
   });
 
+  it('公開状態を指定したフォーム作成や補助的な設定に失敗しても、公開されたフォームを用意できる', () => {
+    const w = ready();
+    w.forms.rejectPublishArgument = true;
+    w.forms.failOptionalSetters = true;
+    w.driver.say(ADMIN, '出席');
+    w.call('runScheduler');
+    const form = w.forms.all()[0];
+    expect(form?.published).toBe(true);
+    expect(form?.answers().map((a) => a['出欠'])).toEqual(['出席']);
+    expect(w.logs.filter((l) => l.level === 'warn').map((l) => l.text).join('\n')).toContain('指定なしで作成します');
+  });
+
   it('フォームへ送信できないとき（1 人 1 回答に制限されたフォームなど）は、回答を保ったまま再送を待つ', () => {
     const w = ready();
     w.driver.say(ADMIN, '出席');
@@ -557,6 +569,75 @@ describe('スプレッドシートのメニュー', () => {
     w.ui.answers.push('https://script.google.com/a/macros/example.co.jp/s/AKfycbx_TEST/exec');
     w.call('menuSetWebhook');
     expect(w.line.webhookEndpoint).toContain('/a/macros/example.co.jp/s/AKfycbx_TEST/exec?key=');
+  });
+
+  describe('Webhook への応答の返し方を、LINE の疎通確認で実際に確かめて決める', () => {
+    const EXEC = 'https://script.google.com/macros/s/AKfycbx_TEST/exec';
+
+    /**
+     * LINE の疎通確認の代役: 登録しようとしている URL へ実際に doPost を呼び、
+     * 返し方（HtmlService の出力か、何も返さないか）に応じて「LINE から見えるステータス」を決める。
+     */
+    function lineSees(w: GasWorld, statusFor: (kind: 'html' | 'none') => number): void {
+      w.line.webhookTest = (endpoint) => {
+        const key = /[?&]key=([^&]+)/.exec(endpoint)?.[1] ?? '';
+        const result = w.post('{"destination":"U1","events":[]}', key);
+        const statusCode = statusFor(result === undefined ? 'none' : 'html');
+        return { statusCode, reason: statusCode === 200 ? 'OK' : 'ERROR_STATUS_CODE' };
+      };
+    }
+
+    it('HtmlService の出力で 200 になる環境では、そのまま使う', () => {
+      const w = ready();
+      lineSees(w, () => 200);
+      w.ui.answers.push(EXEC);
+      w.call('menuSetWebhook');
+      expect(w.ui.last().message).toContain('疎通確認: 成功（ステータス 200）');
+      expect(w.ui.last().message).not.toContain('切り替えました');
+      expect(w.props.WEBHOOK_RESPONSE).toBe('html');
+      expect(w.post('{"events":[]}')).toEqual({ kind: 'html', content: 'OK' });
+    });
+
+    it('HtmlService の出力がリダイレクト（302）になる環境では、「何も返さない」に自動で切り替える', () => {
+      const w = ready();
+      lineSees(w, (kind) => (kind === 'html' ? 302 : 200));
+      w.ui.answers.push(EXEC);
+      w.call('menuSetWebhook');
+      expect(w.ui.last().message).toContain('疎通確認: 成功（ステータス 200）');
+      expect(w.ui.last().message).toContain('応答の返し方を「none」に切り替えました');
+      expect(w.props.WEBHOOK_RESPONSE).toBe('none');
+      expect(w.post('{"events":[]}')).toBeUndefined();
+      // 切り替えたあとも、メッセージは通常どおり処理される
+      expect(w.driver.say(ADMIN, '次回')).toContain('12月定例会');
+      // もう一度設定し直しても、うまくいった返し方を保つ
+      w.ui.answers.push('');
+      w.call('menuSetWebhook');
+      expect(w.props.WEBHOOK_RESPONSE).toBe('none');
+      expect(w.ui.last().message).not.toContain('切り替えました');
+    });
+
+    it('起動が遅くて 1 回目だけ失敗しても、同じ返し方でもう一度確かめる', () => {
+      const w = ready();
+      let calls = 0;
+      w.line.webhookTest = () => {
+        calls += 1;
+        return calls === 1 ? { statusCode: 0, reason: 'REQUEST_TIMEOUT' } : { statusCode: 200, reason: 'OK' };
+      };
+      w.ui.answers.push(EXEC);
+      w.call('menuSetWebhook');
+      expect(w.ui.last().message).toContain('疎通確認: 成功');
+      expect(w.props.WEBHOOK_RESPONSE).toBe('html');
+    });
+
+    it('どちらの返し方でも 200 にならないときは、元に戻して原因の手がかりを表示する', () => {
+      const w = ready();
+      lineSees(w, () => 403);
+      w.ui.answers.push(EXEC);
+      w.call('menuSetWebhook');
+      expect(w.ui.last().message).toContain('疎通確認: 失敗（ステータス 403 / ERROR_STATUS_CODE 403）');
+      expect(w.ui.last().message).toContain('アクセスできるユーザー: 全員');
+      expect(w.props.WEBHOOK_RESPONSE).toBe('html');
+    });
   });
 
   it('Webhook の鍵を再発行すると、古い鍵では届かなくなる', () => {

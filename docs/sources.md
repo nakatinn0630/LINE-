@@ -11,7 +11,7 @@
 
 | 項目 | 状況 |
 | --- | --- |
-| プログラムの論理（登録・出欠・招待・集計・送信・フォーム連携・定期実行） | **確認済み**。自動テスト 197 件が通過（`npm test`） |
+| プログラムの論理（登録・出欠・招待・集計・送信・フォーム連携・定期実行） | **確認済み**。自動テスト 202 件が通過（`npm test`） |
 | Apps Script の API の呼び方（メソッド名・引数の型） | **確認済み**。型定義 `@types/google-apps-script` 2.0.18 に対する型検査が通過（`npm run typecheck`） |
 | 生成物 `dist/Code.js` が Apps Script で読み込める構文か | **確認済み**（ES2019 として構文解析できることをテストで検査） |
 | 実際の Google Apps Script 上での動作 | **未確認**。この開発環境からは Google アカウントへデプロイできないため、実機では動かしていません |
@@ -102,7 +102,8 @@
 | 内容 | 根拠 | このシステムでの扱い |
 | --- | --- | --- |
 | `doPost` が ContentService を返すと、LINE の「検証」で「302 Found」のエラーになる | Qiita・teratail などの報告 12 件（2019〜2026 年）。例: [teratail 256515](https://teratail.com/questions/256515)（2020-04-25） | ContentService を使わない |
-| HtmlService の出力はリダイレクトされない | Stack Overflow の回答など 5 件。例: [回答 69780530](https://stackoverflow.com/a/69780530)（2021-10-30）、[回答 76058620](https://stackoverflow.com/a/76058620)（2023-04-19） | `doPost` は `HtmlService.createHtmlOutput('OK')` を返す |
+| HtmlService の出力はリダイレクトされない | Stack Overflow の回答など 5 件。例: [回答 69780530](https://stackoverflow.com/a/69780530)（2021-10-30）、[回答 76058620](https://stackoverflow.com/a/76058620)（2023-04-19） | `doPost` は既定で `HtmlService.createHtmlOutput('OK')` を返す |
+| `doPost` が何も返さなくても、LINE の「検証」は成功する | [teratail 256515](https://teratail.com/questions/256515)（2020-04-25）、[Qiita の記事](https://qiita.com/4geru/items/5e5e23d6540beed4adc0)（2026-10-01、2026-11-22 更新） | 上の方式で 200 にならなかった場合の切り替え先。「③ Webhook URL を LINE に設定」のときに LINE の疎通確認 API で確かめ、自動で切り替える |
 | Apps Script の中では HTTP ヘッダーを読めない（＝署名を検証できない） | Google 社員の回答 [31751013](https://stackoverflow.com/a/31751013)（2015-07-31）、機能要望 [Issue 67764685](https://issuetracker.google.com/issues/67764685)（2017-10-13 登録、未対応） | Webhook URL に付けた鍵で照合する |
 | 書式なしテキストのセルでも、"=" で始まる値は数式として実行される。アポストロフィを付ければ文字として保存される | [GitHub の検証報告](https://github.com/vednemesicnik/cz.vednemesicnik/issues/942)（2026-11-03。要約経由で確認） | 書式に頼らず、アポストロフィを付けて書き込む。利用者の入力はさらに全角へ置き換える |
 | `async function doPost` は使えない（戻り値が対応していない型になる） | Stack Overflow の報告 4 件（2021〜2024 年）。例: [回答 68880479](https://stackoverflow.com/a/68880479)（2021-08-22） | すべて同期処理で実装 |
@@ -111,7 +112,8 @@
 ## 8. 資料から確認できなかったこと
 
 - LINE が Webhook の応答のリダイレクト（3xx）をたどるかどうか（公式資料に記載なし）。
-- HtmlService を返したときに LINE から見て確実に 200 になるか（上記のとおり報告のみ）。
+- HtmlService を返したとき、または何も返さなかったときに、LINE から見て確実に 200 になるか（上記のとおり報告のみ）。
+  このためセットアップ時に LINE の疎通確認 API（[Test webhook endpoint](https://developers.line.biz/en/reference/messaging-api/#test-webhook-endpoint)）で実際のステータスを確かめ、200 になる返し方を選ぶようにしています。
 - 無効なメッセージで応答 API が 400 を返したとき、応答トークンが消費されるかどうか（カード表示が拒否されたときのテキスト再送は、消費されない前提の「試み」です）。
 - Flex Message のテキストに空文字を指定できるかどうか（このシステムは空のテキストを作りません）。
 - 公開状態を指定しない `FormApp.create(title)` で作ったフォームが、現在も既定で公開されるかどうか（このシステムは明示的に公開します）。

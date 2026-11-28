@@ -34,7 +34,19 @@ const PROP = {
   webhookKey: 'WEBHOOK_KEY',
   memberKeySecret: 'MEMBER_KEY_SECRET',
   webAppUrl: 'WEB_APP_URL',
+  /** Webhook への応答の返し方。"html"（既定）または "none"。 */
+  webhookResponse: 'WEBHOOK_RESPONSE',
 };
+
+/**
+ * Webhook への応答の返し方。
+ *   html … HtmlService の出力を返す（既定）
+ *   none … 何も返さない
+ * どちらも「LINE から見てステータス 200 になる」という利用者の報告がある返し方で、公式資料には明記が無い。
+ * そのため「③ Webhook URL を LINE に設定」のときに、LINE の疎通確認 API で実際に確かめ、
+ * 200 にならなければもう一方へ自動で切り替える。
+ */
+type WebhookResponseMode = 'html' | 'none';
 
 const MENU_NAME = 'LINE出欠';
 
@@ -118,22 +130,24 @@ function errorText(err: unknown): string {
 // ---------------------------------------------------------------------------
 
 /** LINE へ返す応答。ContentService はリダイレクトになるため使わない。 */
-function webhookResponse(): GoogleAppsScript.HTML.HtmlOutput {
-  return HtmlService.createHtmlOutput('OK');
+function webhookResponse(mode: WebhookResponseMode): GoogleAppsScript.HTML.HtmlOutput | undefined {
+  return mode === 'none' ? undefined : HtmlService.createHtmlOutput('OK');
 }
 
 /** LINE の Webhook を受け取る。 */
-export function doPost(e: GoogleAppsScript.Events.DoPost): GoogleAppsScript.HTML.HtmlOutput {
+export function doPost(e: GoogleAppsScript.Events.DoPost): GoogleAppsScript.HTML.HtmlOutput | undefined {
   const started = new Date().getTime();
   let runtime: Runtime | null = null;
+  let mode: WebhookResponseMode = 'html';
   try {
     const props = readProps();
+    if (props[PROP.webhookResponse] === 'none') mode = 'none';
     const expected = props[PROP.webhookKey] ?? '';
     const given = e && e.parameter && typeof e.parameter.key === 'string' ? e.parameter.key : '';
     // 鍵が未発行（セットアップ前）のときも受け付けない
     if (expected === '' || !safeEqual(expected, given)) {
       console.warn('Webhook の鍵が一致しないリクエストを無視しました。');
-      return webhookResponse();
+      return webhookResponse(mode);
     }
     const body = e && e.postData && typeof e.postData.contents === 'string' ? e.postData.contents : '';
     runtime = buildRuntime(props);
@@ -146,7 +160,7 @@ export function doPost(e: GoogleAppsScript.Events.DoPost): GoogleAppsScript.HTML
   } finally {
     if (runtime) runtime.logs.flush();
   }
-  return webhookResponse();
+  return webhookResponse(mode);
 }
 
 /** ブラウザで URL を開いたときの表示（デプロイできているかの確認用）。 */
@@ -337,23 +351,51 @@ function webhookUrlWithKey(webAppUrl: string, key: string): string {
   return webAppUrl + '?key=' + encodeURIComponent(key);
 }
 
+/**
+ * LINE の疎通確認 API で、Webhook URL が LINE から見てステータス 200 を返すかを確かめる。
+ * 200 にならない場合は、応答の返し方（html / none）を切り替えてもう一度確かめる。
+ * 起動に時間がかかって 1 回目だけ失敗することがあるので、同じ返し方で 2 回まで試す。
+ */
+function verifyWebhook(client: LineClient, url: string): string[] {
+  const store = PropertiesService.getScriptProperties();
+  const original: WebhookResponseMode = store.getProperty(PROP.webhookResponse) === 'none' ? 'none' : 'html';
+  const modes: WebhookResponseMode[] = original === 'html' ? ['html', 'none'] : ['none', 'html'];
+  const lines: string[] = [];
+  let lastFailure = '';
+
+  for (const mode of modes) {
+    store.setProperty(PROP.webhookResponse, mode);
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const test = client.testWebhookEndpoint(url);
+      if (test.success) {
+        lines.push('疎通確認: 成功（ステータス ' + test.statusCode + '）');
+        if (mode !== original) {
+          lines.push('応答の返し方を「' + mode + '」に切り替えました（「' + original + '」では LINE から 200 に見えなかったため）。');
+        }
+        return lines;
+      }
+      lastFailure = 'ステータス ' + test.statusCode + ' / ' + test.reason + ' ' + test.detail;
+    }
+  }
+
+  // どちらの返し方でも成功しなかったので、元に戻す
+  store.setProperty(PROP.webhookResponse, original);
+  lines.push('疎通確認: 失敗（' + lastFailure + '）');
+  lines.push('ウェブアプリのデプロイ設定が「次のユーザーとして実行: 自分」「アクセスできるユーザー: 全員」になっているか確認してください。');
+  lines.push('コードを更新した場合は、「デプロイを管理」で既存のデプロイを新しいバージョンに更新してください。');
+  return lines;
+}
+
 /** LINE に Webhook URL を設定し、LINE からの疎通確認の結果を文章にして返す。 */
 function applyWebhook(runtime: Runtime, webAppUrl: string, key: string): string[] {
   const client = lineClient(runtime);
   const url = webhookUrlWithKey(webAppUrl, key);
-  const lines: string[] = [];
+  let lines: string[] = [];
   client.setWebhookEndpoint(url);
   lines.push('LINE に Webhook URL を設定しました。');
   try {
     // 登録の反映を待たずに確かめられるよう、確認する URL を明示する
-    const test = client.testWebhookEndpoint(url);
-    if (test.success) {
-      lines.push('疎通確認: 成功（ステータス ' + test.statusCode + '）');
-    } else {
-      lines.push('疎通確認: 失敗（ステータス ' + test.statusCode + ' / ' + test.reason + ' ' + test.detail + '）');
-      lines.push('ウェブアプリのデプロイ設定が「次のユーザーとして実行: 自分」「アクセスできるユーザー: 全員」になっているか確認してください。');
-      lines.push('しばらく使っていなかった直後は起動に時間がかかり、1 回目だけ失敗することがあります。その場合はもう一度お試しください。');
-    }
+    lines = lines.concat(verifyWebhook(client, url));
   } catch (err) {
     lines.push('疎通確認を実行できませんでした: ' + errorText(err));
   }

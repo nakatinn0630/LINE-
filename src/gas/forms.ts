@@ -89,18 +89,38 @@ export class FormAppGateway implements FormGateway {
     }
   }
 
+  /** 公開状態でフォームを作る。公開状態を指定する作り方に失敗したら、指定なしで作ってから公開する。 */
+  private createPublished(title: string): Form {
+    try {
+      return FormApp.create(title, true);
+    } catch (err) {
+      console.warn('公開状態を指定したフォームの作成に失敗したため、指定なしで作成します: ' + String(err));
+      return FormApp.create(title);
+    }
+  }
+
+  private optional(what: string, fn: () => unknown): void {
+    try {
+      fn();
+    } catch (err) {
+      console.warn('フォームの設定（' + what + '）を変更できませんでした: ' + String(err));
+    }
+  }
+
   ensureForm(spec: FormSpec, existingFormId: string): FormInfo {
     let form: Form;
     if (existingFormId !== '') {
       form = this.open(existingFormId);
     } else {
-      form = FormApp.create(spec.title, true);
+      form = this.createPublished(spec.title);
       this.opened[form.getId()] = form;
-      form.setDescription(spec.description);
-      form.setConfirmationMessage(spec.confirmationMessage);
-      form.setCollectEmail(false);
-      form.setAllowResponseEdits(false);
-      form.setShowLinkToRespondAgain(false);
+      const created = form;
+      // 以下は見た目や補助的な設定なので、どれかに失敗してもフォームの作成自体は続ける
+      this.optional('説明', () => created.setDescription(spec.description));
+      this.optional('確認メッセージ', () => created.setConfirmationMessage(spec.confirmationMessage));
+      this.optional('メールアドレスの収集', () => created.setCollectEmail(false));
+      this.optional('回答の編集', () => created.setAllowResponseEdits(false));
+      this.optional('別の回答を送信のリンク', () => created.setShowLinkToRespondAgain(false));
       this.publish(form);
     }
 
