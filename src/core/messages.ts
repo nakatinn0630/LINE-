@@ -135,6 +135,7 @@ export const MESSAGE_DEFAULTS: Record<string, string> = {
   'rename.done': 'お名前を「{name}」に変更しました。',
 
   // ---- 管理者 ----
+  'admin.eventProblems': '⚠「イベント」シートに入力の不備が {count} 件あり、その行は案内されていません。スプレッドシートのメニュー「LINE出欠」→「設定とイベントを点検」で確認してください。',
   'admin.summary.heading': '【出欠集計】{when} {title}',
   'admin.summary.total': '有効メンバー {members}名 / 回答 {answered}名 / 未回答 {unanswered}名',
   'admin.summary.group': '▼{choice} {count}名',

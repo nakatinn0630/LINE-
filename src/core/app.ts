@@ -11,7 +11,7 @@ import { decodePostback } from './line/postback';
 import type { LineEvent, LineWebhookBody } from './line/types';
 import { LockTimeoutError } from './ports';
 import type { Ports } from './ports';
-import { FLAG_FORM_SYNC, KEY_LAST_FULL_RUN, markOnce } from './session';
+import { FLAG_FORM_SYNC, KEY_LAST_FULL_RUN, KEY_SCHEDULER_BUSY, markOnce } from './session';
 import type { Session } from './session';
 import type { CommandId, Settings } from './settings';
 import { formatInviteCode } from './store';
@@ -38,7 +38,7 @@ import type { BroadcastKind, BroadcastResult } from './usecases/admin';
 import { answer, cancelAction, saveComment, showStatus, startComment } from './usecases/attendance';
 import { answerWindow, eventLabel, upcomingEvents } from './usecases/eventQueries';
 import { ensureEventIds, showEvent, showList, showNext } from './usecases/events';
-import { ensureUpcomingForms, flushPending, requestFormSync } from './usecases/formSync';
+import { ensureUpcomingForms, flushPending, pullFormResponses, requestFormSync } from './usecases/formSync';
 import { SYSTEM_ISSUER, checkInvite, issueAdminInvite, showInvite } from './usecases/invite';
 import { NAME_MAX, onFollow, onNonMemberMessage, onUnfollow, reactivate, replyByStatus } from './usecases/registration';
 import { emptyReport, runScheduler } from './usecases/scheduler';
@@ -65,6 +65,8 @@ export interface Diagnosis {
 
 /** 全体実行（採番・取り込み・自動送信）を行う間隔。 */
 const FULL_RUN_INTERVAL_MS = 55 * 60 * 1000;
+/** 定期実行が動いている印の有効時間（秒）。異常終了して印が残っても、この時間で消える。 */
+const SCHEDULER_BUSY_SECONDS = 300;
 /** Webhook の重複を覚えておく時間（秒）。 */
 const DEDUPE_TTL_SECONDS = 30 * 60;
 
@@ -434,15 +436,23 @@ export class App {
     const full = force || nowMs - last >= FULL_RUN_INTERVAL_MS;
     if (!pending && !full) return emptyReport();
 
-    // 印は処理の前に消す（処理の途中で新しく付いた印を消してしまわないため）
-    cache.remove(FLAG_FORM_SYNC);
-    if (full) cache.put(KEY_LAST_FULL_RUN, String(nowMs), 21600);
+    // 前の定期実行がまだ動いていたら、今回は見送る（同じ回答を二重に送信しに行かないため）。
+    // 印は残したままなので、次の定期実行で処理される。手動の実行（force）は見送らない
+    if (!force && !markOnce(cache, KEY_SCHEDULER_BUSY, SCHEDULER_BUSY_SECONDS)) return emptyReport();
 
-    const ctx = new Context(this.ports);
-    const report = runScheduler(ctx, full);
-    // 送信しきれなかった・失敗した回答が残っていれば、次回の定期実行でもう一度試す
-    if (report.syncRemaining > 0 || report.syncFailed > 0) requestFormSync(ctx);
-    return report;
+    try {
+      // 印は処理の前に消す（処理の途中で新しく付いた印を消してしまわないため）
+      cache.remove(FLAG_FORM_SYNC);
+      if (full) cache.put(KEY_LAST_FULL_RUN, String(nowMs), 21600);
+
+      const ctx = new Context(this.ports);
+      const report = runScheduler(ctx, full);
+      // 送信しきれなかった・失敗した回答が残っていれば、次回の定期実行でもう一度試す
+      if (report.syncRemaining > 0 || report.syncFailed > 0) requestFormSync(ctx);
+      return report;
+    } finally {
+      if (!force) cache.remove(KEY_SCHEDULER_BUSY);
+    }
   }
 
   // ------------------------------------------------------------------
@@ -509,6 +519,8 @@ export class App {
     ensureEventIds(ctx);
     const next = upcomingEvents(ctx).filter((e) => answerWindow(ctx, e) === 'open')[0];
     if (!next) return null;
+    // フォームで回答する方式では、すでに回答した人へ送らないよう、先にフォームの回答を取り込む
+    if (kind === 'remind') pullFormResponses(ctx, next.id);
     return { eventId: next.id, label: eventLabel(ctx, next), targets: broadcastTargets(ctx, next, kind).length };
   }
 
@@ -520,6 +532,7 @@ export class App {
     } catch (err) {
       ctx.log('ERROR', 'form', eventId, 'フォームの用意に失敗しました: ' + describeError(err));
     }
+    if (kind === 'remind') pullFormResponses(ctx, eventId);
     return broadcast(ctx, eventId, kind);
   }
 }

@@ -1,6 +1,8 @@
 import { describe, expect, it } from 'vitest';
 
+import { Context } from '../../src/core/context';
 import { renderPrefillUrl, signMemberKey, verifyMemberKey } from '../../src/core/forms';
+import { ensureEventForm } from '../../src/core/usecases/formSync';
 import { NodeCrypto } from '../../src/node/memory';
 import type { MemoryForm } from '../../src/node/memory';
 import type { LineDriver } from '../../src/node/driver';
@@ -136,6 +138,76 @@ describe('Google フォーム出力（自動送信）', () => {
     const responses = onlyForm(d).responses;
     expect(responses.map((r) => r.values['出欠'])).toEqual(['未定']);
     expect(attendanceRow(d, '山田 花子')).toMatchObject({ 回答: '未定', フォーム連携: '連携済み' });
+  });
+
+  it('同じ回答を 2 つの実行が同時に送信しても、フォームには 1 件しか残らない', () => {
+    const d = community();
+    d.say(ALICE, '出席');
+    // 定期実行がフォームへ送信している最中（ロックの外）に、メニューからの送信が重なった状況
+    const original = d.world.forms.submitResponse.bind(d.world.forms);
+    let overlapped = false;
+    d.world.forms.submitResponse = (formId, values) => {
+      if (!overlapped) {
+        overlapped = true;
+        d.app.prepareForms();
+      }
+      return original(formId, values);
+    };
+    d.app.runScheduler();
+    d.world.forms.submitResponse = original;
+
+    const form = onlyForm(d);
+    expect(form.responses).toHaveLength(1);
+    expect(attendanceRow(d, '山田 花子')).toMatchObject({ フォーム連携: '連携済み' });
+    expect(attendanceRow(d, '山田 花子')['フォーム回答ID']).toBe(form.responses[0]?.id);
+    expect(d.world.logs.errors()).toEqual([]);
+  });
+
+  it('送信したあと記録の段階で混雑していたら、送信した回答を取り消して次回やり直す', () => {
+    const d = community();
+    d.say(ALICE, '出席');
+    d.app.runScheduler(true); // フォームを先に用意しておく（回答も 1 件送信される）
+    d.say(ALICE, '欠席');
+
+    // フォームへの送信は成功するが、その直後のロックが取れない
+    const original = d.world.forms.submitResponse.bind(d.world.forms);
+    d.world.forms.submitResponse = (formId, values) => {
+      const id = original(formId, values);
+      d.world.lock.busy = true;
+      return id;
+    };
+    d.world.clock.advance(5);
+    const report = d.app.runScheduler();
+    d.world.forms.submitResponse = original;
+    d.world.lock.busy = false;
+
+    expect(report).toMatchObject({ synced: 0, syncFailed: 1 });
+    // 宙に浮いた回答は残っていない（前回の「出席」だけ）
+    expect(onlyForm(d).responses.map((r) => r.values['出欠'])).toEqual(['出席']);
+    expect(attendanceRow(d, '山田 花子')).toMatchObject({ 回答: '欠席', フォーム連携: '未連携' });
+
+    // 次の定期実行で送り直され、最新の 1 件に置き換わる
+    d.world.clock.advance(5);
+    expect(d.app.runScheduler()).toMatchObject({ skipped: false, synced: 1 });
+    expect(onlyForm(d).responses.map((r) => r.values['出欠'])).toEqual(['欠席']);
+  });
+
+  it('共通フォームは、複数の実行が続けて用意しようとしても 1 つしか作られない', () => {
+    const d = community();
+    d.world.tables.setSetting('FORM_STRATEGY', '共通フォーム');
+    addEvent(d, { title: '新年会', date: '2027-01-15' });
+    d.say(ALICE, '次回'); // イベント ID を振っておく
+    // 2 つの実行が、どちらも「共通フォームはまだ無い」という設定を読み込んだ状態から始まる
+    const first = new Context(d.world.ports);
+    const second = new Context(d.world.ports);
+    expect(second.settings.formId).toBe('');
+    ensureEventForm(first, 'E0001');
+    // 後から動く実行は、ロックを取ったあとに最新の設定を読み直すので、同じフォームを使う
+    ensureEventForm(second, 'E0002');
+    expect(Object.keys(d.world.forms.forms)).toHaveLength(1);
+    const ids = d.world.tables.rows('events').map((e) => e['フォームID']);
+    expect(ids[0]).toBe(ids[1]);
+    expect(d.world.tables.rows('settings').filter((r) => r['キー'] === 'FORM_ID')[0]?.['値']).toBe(ids[0]);
   });
 
   it('送信に失敗しても回答は失われず、次の定期実行で再送する', () => {
@@ -313,6 +385,79 @@ describe('Google フォームで回答する方式（事前入力リンク）', 
     d.say(ADMIN, '集計');
     expect(d.world.tables.rows('attendance')).toHaveLength(0);
     expect(d.world.logs.entries.filter((e) => e.level === 'WARN').map((e) => e.message).join('\n')).toContain('選択肢にない回答を無視しました');
+  });
+
+  it('回答期限を過ぎてからフォームに届いた回答は受け付けない（以前のリンクを開いた場合など）', () => {
+    for (const strategy of ['イベントごと', '共通フォーム']) {
+      const d = community();
+      d.world.tables.setSetting('FORM_OUTPUT_MODE', 'フォームで回答');
+      d.world.tables.setSetting('FORM_STRATEGY', strategy);
+      (d.world.tables.data.events[1] as string[])[8] = '2026-12-07';
+      d.app.runScheduler(true);
+      d.say(ALICE, '次回');
+      const attend = d.uriOf(ALICE, '出席で回答');
+      const absent = d.uriOf(ALICE, '欠席で回答');
+
+      // 期限内の回答は受け付ける
+      d.world.clock.set('2026-12-07T23:50:00');
+      d.world.forms.submitFromUrl(absent);
+      d.world.clock.advance(1);
+      expect(d.say(ALICE, '出欠確認')).toContain('あなたの回答: 欠席');
+
+      // 期限後に、古いリンクから回答を変えようとしても反映しない
+      d.world.clock.set('2026-12-08T09:00:00');
+      if (strategy === '共通フォーム') d.world.forms.submitFromUrl(attend);
+      else Object.values(d.world.forms.forms)[0]?.responses.push({ id: 'late', timestampMs: d.world.clock.nowMs(), values: { ...(Object.values(d.world.forms.forms)[0]?.responses[0]?.values ?? {}), 出欠: '出席' } });
+      d.world.clock.advance(1);
+      expect(d.say(ADMIN, '集計')).toContain('▼欠席 1名\n山田 花子');
+      expect(attendanceRow(d, '山田 花子')).toMatchObject({ 回答: '欠席' });
+      const warnings = d.world.logs.entries.filter((e) => e.level === 'WARN').map((e) => e.message);
+      expect(warnings.filter((m) => m.indexOf('フォームに届いた回答を受け付けませんでした') >= 0)).toHaveLength(1);
+      expect(warnings.join('\n')).toContain('回答期限後');
+      // 同じ回答について、何度もログを残さない
+      d.world.clock.advance(1);
+      d.say(ADMIN, '集計');
+      expect(d.world.logs.entries.filter((e) => e.message.indexOf('フォームに届いた回答を受け付けませんでした') >= 0)).toHaveLength(1);
+    }
+  });
+
+  it('回答の変更を禁止している場合、フォームで回答し直しても最初の回答のままにする', () => {
+    const d = formMode();
+    d.world.tables.setSetting('ALLOW_CHANGE', 'いいえ');
+    d.say(ALICE, '次回');
+    const attend = d.uriOf(ALICE, '出席で回答');
+    const absent = d.uriOf(ALICE, '欠席で回答');
+    d.world.forms.submitFromUrl(attend);
+    d.world.clock.advance(1);
+    d.say(ADMIN, '集計');
+    d.world.forms.submitFromUrl(absent);
+    d.world.clock.advance(1);
+    expect(d.say(ADMIN, '集計')).toContain('▼出席 1名\n山田 花子');
+    expect(d.world.logs.entries.map((e) => e.message).join('\n')).toContain('回答の変更は不可');
+  });
+
+  it('受付を終了した開催予定に届いたフォーム回答は受け付けない', () => {
+    const d = formMode();
+    d.say(ALICE, '次回');
+    const attend = d.uriOf(ALICE, '出席で回答');
+    (d.world.tables.data.events[1] as string[])[9] = '受付終了';
+    d.world.forms.submitFromUrl(attend);
+    d.world.clock.advance(1);
+    expect(d.say(ADMIN, '集計')).toContain('▼出席 0名');
+    expect(d.world.logs.entries.map((e) => e.message).join('\n')).toContain('受付していない開催予定');
+  });
+
+  it('メニューからのリマインドも、送る前にフォームの回答を取り込む', () => {
+    const d = formMode();
+    d.say(ALICE, '次回');
+    d.world.forms.submitFromUrl(d.uriOf(ALICE, '出席で回答'));
+    d.world.clock.advance(1);
+    // 花子はフォームで回答済みなので、対象は残りの 2 名
+    expect(d.app.previewBroadcast('remind')).toMatchObject({ targets: 2 });
+    d.world.forms.submitFromUrl(d.uriOf(ALICE, '出席で回答').replace(/M0002/, 'M0002')); // 変化なし（同じ人の再送）
+    const result = d.app.broadcast('E0001', 'remind');
+    expect(result).toMatchObject({ targets: 2, ok: 2 });
+    expect(d.world.line.sent.filter((s) => s.via === 'multicast')[0]?.to).not.toContain(ALICE);
   });
 
   it('LINE で「出席」と送っても記録はせず、フォームへのリンクを案内する', () => {

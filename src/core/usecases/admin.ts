@@ -15,11 +15,11 @@ import { markOnce } from '../session';
 import type { Session } from '../session';
 import { cleanSingleLine, joinNames, normalizeCommand, truncate } from '../text';
 import type { Attendance, CommunityEvent, Member } from '../types';
-import { postbackAction, renderViews, textView } from '../view';
+import { label, postbackAction, renderViews, textView } from '../view';
 import type { Card, View } from '../view';
 import { cancelAction } from './attendance';
-import { answerWindow, eventLabel, eventWhen, isListed, tally, upcomingEvents } from './eventQueries';
-import { buildEventCard } from './events';
+import { addSentMark, announceMark, answerWindow, eventLabel, eventWhen, isListed, tally, upcomingEvents } from './eventQueries';
+import { buildEventCard, eventProblemWarning } from './events';
 import { ensureEventForm, pullFormResponses } from './formSync';
 
 export type BroadcastKind = 'announce' | 'remind';
@@ -31,7 +31,8 @@ const CONFIRM_VALID_MINUTES = 15;
 
 /** 管理メニューを表示する。 */
 export function showAdminMenu(ctx: Context, replyToken: string | undefined): void {
-  ctx.reply(replyToken, [textView(ctx.msg.t('help.admin'))], ctx.adminMenu());
+  const warning = eventProblemWarning(ctx);
+  ctx.reply(replyToken, [textView(ctx.msg.t('help.admin') + (warning === '' ? '' : '\n\n' + warning))], ctx.adminMenu());
 }
 
 /** 対象のイベント（ID 指定が無ければ直近のイベント）。 */
@@ -63,8 +64,10 @@ function nameWithComment(ctx: Context, a: Attendance): string {
 export function showSummary(ctx: Context, replyToken: string | undefined, eventId: string | undefined): void {
   const { msg } = ctx;
   const e = pickEvent(ctx, eventId);
+  const warning = eventProblemWarning(ctx);
   if (!e) {
-    ctx.reply(replyToken, [textView(msg.t(eventId ? 'event.notFound' : 'event.none'))], ctx.adminMenu());
+    const text = msg.t(eventId ? 'event.notFound' : 'event.none');
+    ctx.reply(replyToken, [textView(text + (warning === '' ? '' : '\n\n' + warning))], ctx.adminMenu());
     return;
   }
   pullFormResponses(ctx, e.id);
@@ -91,6 +94,10 @@ export function showSummary(ctx: Context, replyToken: string | undefined, eventI
   if (e.formEditUrl !== '') {
     lines.push('');
     lines.push(msg.t('admin.summary.form', { url: e.formEditUrl }));
+  }
+  if (warning !== '') {
+    lines.push('');
+    lines.push(warning);
   }
   ctx.reply(replyToken, [textView(lines.join('\n'))], otherEventActions(ctx, 'sum', e).concat(ctx.adminMenu()));
 }
@@ -213,6 +220,7 @@ export function broadcast(ctx: Context, eventId: string, kind: BroadcastKind): B
       const fresh = ctx.store.eventById(eventId);
       if (!fresh) return;
       fresh.announcedAt = ctx.stamp();
+      addSentMark(fresh, announceMark(fresh));
       ctx.store.events.save(fresh);
     });
   }
@@ -281,7 +289,7 @@ export function startCreateEvent(ctx: Context, admin: Member, replyToken: string
 function askWhen(ctx: Context, replyToken: string | undefined, prefix: string): void {
   const picker: LineAction = {
     type: 'datetimepicker',
-    label: ctx.msg.t('button.pickDateTime'),
+    label: label(ctx.msg.t('button.pickDateTime')),
     data: 'a=evwhen',
     mode: 'datetime',
     min: ctx.nowMinute(),
@@ -411,7 +419,7 @@ export function finishCreateEvent(ctx: Context, admin: Member, replyToken: strin
   const created = store.transaction(() => {
     const stamp = ctx.stamp();
     return store.events.insert({
-      id: store.nextId('E', store.events.all().map((e) => e.id)),
+      id: store.nextEventId(),
       title: session.title,
       date: session.date,
       startTime: session.time,
@@ -426,7 +434,7 @@ export function finishCreateEvent(ctx: Context, admin: Member, replyToken: strin
       formEditUrl: '',
       formPrefill: '',
       announcedAt: '',
-      remindedDays: '',
+      sentMarks: '',
       formPulledAt: '',
       formClosed: false,
       createdAt: stamp,
@@ -484,7 +492,8 @@ export function showPending(ctx: Context, replyToken: string | undefined): void 
     ctx.reply(replyToken, [textView(msg.t('admin.pending.none'))], ctx.adminMenu());
     return;
   }
-  const cards: Card[] = pending.slice(0, 10).map((m) => {
+  // テキスト表示ではボタンがクイックリプライ（最大 13 個）になるので、一度に表示するのは 5 名まで
+  const cards: Card[] = pending.slice(0, 5).map((m) => {
     const approve = postbackAction(msg.t('button.approve'), { a: 'apv', m: m.id }, msg.t('button.approve') + ': ' + m.name);
     return {
       tag: msg.t('admin.pending.heading', { count: pending.length }),
@@ -499,7 +508,10 @@ export function showPending(ctx: Context, replyToken: string | undefined): void 
         { style: 'primary', action: approve },
         { style: 'secondary', action: postbackAction(msg.t('button.reject'), { a: 'rej', m: m.id }, msg.t('button.reject') + ': ' + m.name) },
       ],
-      compact: postbackAction(msg.t('button.approve') + ': ' + m.name, { a: 'apv', m: m.id }, msg.t('button.approve') + ': ' + m.name),
+      compact: [
+        postbackAction(msg.t('button.approve') + ': ' + m.name, { a: 'apv', m: m.id }, msg.t('button.approve') + ': ' + m.name),
+        postbackAction(msg.t('button.reject') + ': ' + m.name, { a: 'rej', m: m.id }, msg.t('button.reject') + ': ' + m.name),
+      ],
     };
   });
   const view: View = cards.length === 1 ? { kind: 'card', card: cards[0] as Card } : { kind: 'carousel', cards };

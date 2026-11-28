@@ -137,7 +137,7 @@ export const TABLES: Record<TableId, TableDef> = {
       { key: 'formId', header: 'フォームID', width: 120, system: true },
       { key: 'formPrefill', header: 'フォーム事前入力URL', width: 160, system: true },
       { key: 'announcedAt', header: '案内送信日時', width: 150, system: true },
-      { key: 'remindedDays', header: 'リマインド送信済み', width: 120, system: true },
+      { key: 'sentMarks', header: '送信記録', width: 160, system: true },
       { key: 'formPulledAt', header: 'フォーム取込時刻', width: 120, system: true },
       { key: 'formClosed', header: 'フォーム締切済み', width: 110, system: true },
       { key: 'createdAt', header: '作成日時', width: 150, system: true },

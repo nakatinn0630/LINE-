@@ -25,6 +25,15 @@ export class GasLock implements Lock {
     const lock = LockService.getScriptLock();
     if (!lock.tryLock(LOCK_WAIT_MS)) throw new LockTimeoutError();
     try {
+      // ロックを待っている間に他の実行が書き込んだ内容を、確実に読み直せるようにする。
+      // Apps Script は読み込みを先読みキャッシュすることがあり、flush でその影響を避ける
+      // （flush で読み込みのキャッシュまで更新されるかは公式資料で確認できていないが、害は無い）
+      try {
+        SpreadsheetApp.flush();
+      } catch (err) {
+        // ここでの flush は念のための措置なので、失敗しても処理は続ける
+        console.warn('ロック取得直後の flush に失敗しました: ' + String(err));
+      }
       return fn();
     } finally {
       try {

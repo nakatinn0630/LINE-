@@ -72,8 +72,11 @@ export interface CommunityEvent {
   /** 事前入力 URL のテンプレート（{name} などのプレースホルダー入り）。 */
   formPrefill: string;
   announcedAt: string;
-  /** 送信済みリマインドの「何日前」一覧。例: "3,1" */
-  remindedDays: string;
+  /**
+   * 案内・リマインドの送信記録。開催日ごとに記録するので、開催日を変更すると新しい日付に対してもう一度送信される。
+   * 例: "A:2026-12-10,R3:2026-12-10"（A = 案内、R3 = 3 日前のリマインド）
+   */
+  sentMarks: string;
   /** フォームの回答を最後に取り込んだ時刻（エポックミリ秒の文字列）。 */
   formPulledAt: string;
   /** 回答期限後にフォームの受付を止めたかどうか（フォームで回答する方式のとき）。 */

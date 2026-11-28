@@ -58,6 +58,16 @@ function stripControl(input: string, keepNewline: boolean): string {
     const isControl = code < 0x20 || code === 0x7f || (code >= 0x80 && code <= 0x9f);
     const isInvisible = code === 0x200b || code === 0x200e || code === 0x200f || code === 0xfeff || (code >= 0x202a && code <= 0x202e);
     if (isInvisible) continue;
+    // 対になっていないサロゲート（壊れた文字）は取り除く。残すと URL エンコードなどで例外になる
+    if (code >= 0xd800 && code <= 0xdbff) {
+      const next = input.charCodeAt(i + 1);
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        out += input.charAt(i) + input.charAt(i + 1);
+        i += 1;
+      }
+      continue;
+    }
+    if (code >= 0xdc00 && code <= 0xdfff) continue;
     if (isControl) {
       if (code === 0x0a && keepNewline) out += '\n';
       else out += ' ';

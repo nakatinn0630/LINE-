@@ -10,13 +10,13 @@
 
 import type { Context } from '../context';
 import { describeError } from '../context';
-import { addDays, toSheetTimestamp } from '../datetime';
+import { addDays, toMinute, toSheetTimestamp } from '../datetime';
 import { buildFormSpec, formValuesByKey, signMemberKey, toKeyValues, toTitleValues, verifyMemberKey } from '../forms';
 import type { FormSpec } from '../ports';
-import { FLAG_FORM_SYNC } from '../session';
+import { FLAG_FORM_SYNC, markOnce } from '../session';
 import { cleanMultiline, truncate } from '../text';
 import type { Attendance, CommunityEvent } from '../types';
-import { answerWindow, eventEnd, isListed, upcomingEvents } from './eventQueries';
+import { answerLimit, answerWindow, eventEnd, isListed, upcomingEvents } from './eventQueries';
 
 /** コメントの最大文字数。 */
 export const COMMENT_MAX = 200;
@@ -28,10 +28,23 @@ function specFor(ctx: Context, e: CommunityEvent): FormSpec {
   return buildFormSpec(ctx.settings, ctx.msg, ctx.settings.formStrategy === 'single' ? null : e, ctx.today);
 }
 
+/**
+ * イベントごとにフォームを分ける方式なのに、上の行のイベントと同じフォーム ID が入っているか。
+ * 行をコピーして作ったイベントで起きる。そのまま使うと、別の開催回のフォームへ回答が混ざってしまう。
+ */
+function formBelongsToEarlierRow(ctx: Context, e: CommunityEvent): boolean {
+  if (ctx.settings.formStrategy !== 'per_event' || e.formId === '') return false;
+  for (const other of ctx.store.events.all()) {
+    if (other.id === e.id) return false;
+    if (other.formId === e.formId) return true;
+  }
+  return false;
+}
+
 /** フォームの準備（作成・事前入力 URL の取得）がまだ必要か。 */
 export function needsForm(ctx: Context, e: CommunityEvent): boolean {
   if (ctx.settings.formMode === 'off') return false;
-  if (e.formId === '') return true;
+  if (e.formId === '' || formBelongsToEarlierRow(ctx, e)) return true;
   return ctx.settings.formMode === 'prefill_link' && e.formPrefill === '';
 }
 
@@ -55,7 +68,14 @@ export function ensureEventForm(ctx: Context, eventId: string): CommunityEvent |
     if (!needsForm(ctx, e)) return e;
 
     const single = ctx.settings.formStrategy === 'single';
-    const info = ctx.ports.forms.ensureForm(specFor(ctx, e), single ? ctx.settings.formId : e.formId);
+    let existingFormId = formBelongsToEarlierRow(ctx, e) ? '' : e.formId;
+    if (single) {
+      // 共通フォームの ID は、ロックを取ったあとの最新の設定から読む
+      // （待っている間に別の実行が作成していた場合に、もう 1 つ作ってしまわないため）
+      existingFormId = (ctx.store.readSettingsFresh().FORM_ID ?? '').trim();
+      ctx.settings.formId = existingFormId;
+    }
+    const info = ctx.ports.forms.ensureForm(specFor(ctx, e), existingFormId);
     if (single && ctx.settings.formId !== info.formId) {
       ctx.store.writeSetting('FORM_ID', info.formId);
       ctx.settings.formId = info.formId;
@@ -113,14 +133,46 @@ function markSyncError(ctx: Context, eventId: string, memberId: string, rev: num
   ctx.log('ERROR', 'form', memberId, 'フォームへの送信に失敗しました（' + eventId + '）: ' + message);
 }
 
+/** フォームの回答を 1 件取り消す（失敗しても処理は続ける）。 */
+function discardResponse(ctx: Context, formId: string, responseId: string, who: string, why: string): void {
+  try {
+    ctx.ports.forms.deleteResponse(formId, responseId);
+  } catch (err) {
+    ctx.log('WARN', 'form', who, why + 'の削除に失敗しました（フォームに残っています）: ' + describeError(err));
+  }
+}
+
 /**
- * 1 件の回答を Google フォームへ送信する。成功したら true。
+ * その回答 ID を、別の行（別のメンバーや別のイベントの回答）も指しているか。
+ * 「出欠」シートの行をコピーして別の人の回答を書き込むと、回答 ID も一緒にコピーされる。
+ * その ID を「この行の古い回答」として消すと、コピー元の人の回答を消してしまう。
+ */
+function responseUsedByAnotherRow(ctx: Context, responseId: string, eventId: string, memberId: string): boolean {
+  return ctx.store.attendance.all().some((a) => a.formResponseId === responseId && !(a.eventId === eventId && a.memberId === memberId));
+}
+
+/**
+ * 1 件の回答を Google フォームへ送信する。成功したら true。例外は投げない。
  *
- * 流れ: (1) 現在の回答内容でフォームへ送信 → (2) ロックを取り、送信中に回答が変わっていないか版番号で確認
+ * 流れ: (1) 現在の回答内容でフォームへ送信 → (2) ロックを取り、送信中に状況が変わっていないか確認
  *       → (3) 変わっていなければ回答 ID を記録し、古い回答を削除。変わっていたら今送った回答を取り消す。
  * フォームへの送信（数秒かかる）をロックの外で行うので、他の人の回答処理を待たせない。
+ *
+ * (2) で確認するのは次の 2 点。
+ *   - 版番号が同じか … 送信中に本人が回答を変えていないか
+ *   - まだ未連携で、回答 ID も送信前と同じか … 別の実行が同じ回答を先に送信し終えていないか
+ *     （定期実行が重なったときに、同じ回答がフォームに 2 件入るのを防ぐ）
  */
 export function pushAttendance(ctx: Context, eventId: string, memberId: string): boolean {
+  try {
+    return pushAttendanceUnsafe(ctx, eventId, memberId);
+  } catch (err) {
+    ctx.log('WARN', 'form', memberId, 'フォームへの送信を完了できませんでした（次の定期実行でやり直します）: ' + describeError(err));
+    return false;
+  }
+}
+
+function pushAttendanceUnsafe(ctx: Context, eventId: string, memberId: string): boolean {
   if (ctx.settings.formMode !== 'auto_submit') return false;
   const row = ctx.store.attendanceOf(eventId, memberId);
   if (!row || (row.formSync !== 'pending' && row.formSync !== 'error')) return false;
@@ -163,32 +215,36 @@ export function pushAttendance(ctx: Context, eventId: string, memberId: string):
     }
   }
 
-  const committed = ctx.store.transaction(() => {
-    const fresh = ctx.store.attendanceOf(eventId, memberId);
-    if (!fresh || fresh.rev !== rev) return false;
-    fresh.formResponseId = responseId;
-    fresh.formSync = 'synced';
-    fresh.formSyncNote = '';
-    ctx.store.attendance.save(fresh);
-    return true;
-  });
+  let committed: boolean;
+  let deletePrevious = false;
+  try {
+    committed = ctx.store.transaction(() => {
+      const fresh = ctx.store.attendanceOf(eventId, memberId);
+      if (!fresh || fresh.rev !== rev) return false;
+      if (fresh.formSync === 'synced' || fresh.formResponseId !== previousResponseId) return false;
+      fresh.formResponseId = responseId;
+      fresh.formSync = 'synced';
+      fresh.formSyncNote = '';
+      ctx.store.attendance.save(fresh);
+      deletePrevious =
+        ctx.settings.formReplacePrevious &&
+        previousResponseId !== '' &&
+        previousResponseId !== responseId &&
+        !responseUsedByAnotherRow(ctx, previousResponseId, eventId, memberId);
+      return true;
+    });
+  } catch (err) {
+    // 記録できなかった（混雑でロックを取れない、など）。送信した回答が宙に浮かないよう取り消す
+    discardResponse(ctx, formId, responseId, memberId, '記録できなかった回答');
+    throw err;
+  }
 
   if (!committed) {
-    // 送信中に回答が変更された。今送った分は古い内容なので取り消す（新しい内容は後続の処理が送る）
-    try {
-      ctx.ports.forms.deleteResponse(formId, responseId);
-    } catch (err) {
-      ctx.log('WARN', 'form', memberId, '古い回答の取り消しに失敗しました: ' + describeError(err));
-    }
+    // 送信中に回答が変更された、または別の実行が先に送信を終えた。今送った分は不要なので取り消す
+    discardResponse(ctx, formId, responseId, memberId, '重複した回答');
     return false;
   }
-  if (ctx.settings.formReplacePrevious && previousResponseId !== '' && previousResponseId !== responseId) {
-    try {
-      ctx.ports.forms.deleteResponse(formId, previousResponseId);
-    } catch (err) {
-      ctx.log('WARN', 'form', memberId, '変更前の回答の削除に失敗しました: ' + describeError(err));
-    }
-  }
+  if (deletePrevious) discardResponse(ctx, formId, previousResponseId, memberId, '変更前の回答');
   return true;
 }
 
@@ -251,6 +307,7 @@ export function pullFormResponses(ctx: Context, eventId: string): number {
   const spec = specFor(ctx, current);
   const superseded: string[] = [];
   const ignored: string[] = [];
+  const refused: string[] = [];
 
   const applied = ctx.store.transaction(() => {
     const e = ctx.store.eventById(eventId);
@@ -266,18 +323,39 @@ export function pullFormResponses(ctx: Context, eventId: string): number {
       const member = ctx.store.memberById(memberId);
       if (!member || member.status === 'suspended' || member.status === 'pending') continue;
       const choice = (byKey.status ?? '').trim();
+      // 同じ回答を何度も記録しないよう、受け付けなかった回答は 1 回だけログに残す
+      const logOnce = markOnce(ctx.ports.cache, 'fr:' + record.id, 21600);
       if (ctx.settings.choices.indexOf(choice) < 0) {
-        ignored.push(member.id + ':「' + truncate(choice, 30) + '」');
+        if (logOnce) ignored.push(member.id + ':「' + truncate(choice, 30) + '」');
         continue;
       }
       const comment = cleanMultiline(byKey.comment ?? '', COMMENT_MAX);
-      const stamp = toSheetTimestamp(ctx.ports.clock.toLocal(record.timestampMs, ctx.settings.timeZone));
+      const local = ctx.ports.clock.toLocal(record.timestampMs, ctx.settings.timeZone);
+      const stamp = toSheetTimestamp(local);
 
       const existing = ctx.store.attendanceOf(e.id, member.id);
+      if (existing && existing.formResponseId === record.id) continue;
+
+      // LINE で回答するときと同じ条件を、フォームに送信された時刻で確かめる。
+      // 以前に配ったリンクは期限後も開けるため、ここで判定しないと期限や変更禁止をすり抜けてしまう
+      let refusal = '';
+      if (!isListed(e) || e.status !== 'published') refusal = '受付していない開催予定';
+      else if (toMinute(local) > answerLimit(e)) refusal = '回答期限後';
+      else if (existing && !ctx.settings.allowChange) refusal = '回答の変更は不可';
+      if (refusal !== '') {
+        if (logOnce) refused.push(member.id + '「' + choice + '」' + stamp + '（' + refusal + '）');
+        continue;
+      }
+
       if (existing) {
-        if (existing.formResponseId === record.id) continue;
         if (existing.updatedAt > stamp) continue;
-        if (existing.formResponseId !== '' && ctx.settings.formReplacePrevious) superseded.push(existing.formResponseId);
+        if (
+          existing.formResponseId !== '' &&
+          ctx.settings.formReplacePrevious &&
+          !responseUsedByAnotherRow(ctx, existing.formResponseId, e.id, member.id)
+        ) {
+          superseded.push(existing.formResponseId);
+        }
         existing.eventTitle = e.title;
         existing.memberName = member.name;
         existing.choice = choice;
@@ -317,13 +395,10 @@ export function pullFormResponses(ctx: Context, eventId: string): number {
   if (ignored.length > 0) {
     ctx.log('WARN', 'form', eventId, '選択肢にない回答を無視しました: ' + ignored.join(' '));
   }
-  for (const responseId of superseded) {
-    try {
-      ctx.ports.forms.deleteResponse(formId, responseId);
-    } catch (err) {
-      ctx.log('WARN', 'form', eventId, '変更前の回答の削除に失敗しました: ' + describeError(err));
-    }
+  if (refused.length > 0) {
+    ctx.log('WARN', 'form', eventId, 'フォームに届いた回答を受け付けませんでした（フォームには残っています）: ' + refused.join(' / '));
   }
+  for (const responseId of superseded) discardResponse(ctx, formId, responseId, eventId, '変更前の回答');
   return applied;
 }
 

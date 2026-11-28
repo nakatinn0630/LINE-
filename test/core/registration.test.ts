@@ -57,6 +57,35 @@ describe('紹介制の登録', () => {
     expect(d.say(ALICE, zenkaku)).toContain('紹介コードを確認しました');
   });
 
+  it('ハイフンの代わりに長音記号や全角ダッシュで打ったコードも受け付ける', () => {
+    const d = newDriver();
+    bootstrapAdmin(d);
+    for (const dash of ['ー', '－', '‐', '–', '—', '−', 'ｰ']) {
+      const code = codeIn(d.say(ADMIN, '招待'));
+      const userId = 'Udash' + dash.charCodeAt(0);
+      d.follow(userId);
+      expect(d.say(userId, code.replace('-', dash))).toContain('紹介コードを確認しました');
+      expect(d.say(userId, '参加者' + dash.charCodeAt(0))).toContain('登録が完了しました');
+    }
+  });
+
+  it('名前を聞かれているときに紹介コードをもう一度送っても、コードを名前として登録しない', () => {
+    const d = newDriver();
+    bootstrapAdmin(d);
+    const code = codeIn(d.say(ADMIN, '招待'));
+    d.follow(ALICE);
+    d.say(ALICE, code);
+    expect(d.say(ALICE, code)).toContain('お名前（フルネーム）を送信してください');
+    expect(d.say(ALICE, code.toLowerCase().replace('-', ' '))).toContain('お名前（フルネーム）を送信してください');
+    expect(d.world.tables.rows('members')).toHaveLength(1);
+    expect(d.say(ALICE, '山田 花子')).toContain('山田 花子さん、登録が完了しました');
+    // 英数字だけの名前（コードではないもの）は、そのまま名前として使える
+    const code2 = codeIn(d.say(ADMIN, '招待'));
+    d.follow(BOB);
+    d.say(BOB, code2);
+    expect(d.say(BOB, 'Taro Yamada')).toContain('Taro Yamadaさん、登録が完了しました');
+  });
+
   it('誤ったコードを 5 回続けると受付を一時停止し、30 分後に再開する', () => {
     const d = newDriver();
     bootstrapAdmin(d);

@@ -12,8 +12,9 @@ import type { Context } from '../context';
 import { describeError } from '../context';
 import { diffDays } from '../datetime';
 import type { CommunityEvent } from '../types';
+import { markOnce } from '../session';
 import { broadcast, broadcastTargets } from './admin';
-import { answerWindow, upcomingEvents } from './eventQueries';
+import { addSentMark, announceMark, answerWindow, hasSentMark, remindMark, upcomingEvents } from './eventQueries';
 import { ensureEventIds } from './events';
 import { ensureUpcomingForms, flushPending, maintainFormAcceptance, pullFormResponses } from './formSync';
 
@@ -59,21 +60,18 @@ function inSendHours(ctx: Context): boolean {
 
 /**
  * 「送信済み」の印を先に付ける（同時に 2 つの実行が走っても二重送信しないため）。
- * 印を付けられたら true。
+ * 印を付けられたら true。印は開催日ごとに付けるので、開催日を変更すると新しい日付に対してもう一度送信される。
  */
 function claim(ctx: Context, eventId: string, kind: 'announce' | 'remind', days: number): boolean {
   return ctx.store.transaction(() => {
     const e = ctx.store.eventById(eventId);
     if (!e) return false;
-    if (kind === 'announce') {
-      if (e.announcedAt !== '') return false;
-      e.announcedAt = ctx.stamp();
-    } else {
-      const sent = e.remindedDays.split(',').map((s) => s.trim()).filter((s) => s !== '');
-      if (sent.indexOf(String(days)) >= 0) return false;
-      sent.push(String(days));
-      e.remindedDays = sent.join(',');
-    }
+    const mark = kind === 'announce' ? announceMark(e) : remindMark(e, days);
+    if (hasSentMark(e, mark)) return false;
+    // 案内を送った当日は、リマインドを重ねて送らない（最新の内容で確かめる）
+    if (kind === 'remind' && e.announcedAt.slice(0, 10) === ctx.today) return false;
+    addSentMark(e, mark);
+    if (kind === 'announce') e.announcedAt = ctx.stamp();
     ctx.store.events.save(e);
     return true;
   });
@@ -89,16 +87,16 @@ function autoSend(ctx: Context, report: SchedulerReport): void {
     if (ctx.elapsedMs() > MAX_ELAPSED_MS) return;
     const daysUntil = diffDays(ctx.today, e.date);
 
-    if (settings.autoAnnounceDaysBefore !== null && e.announcedAt === '' && daysUntil >= 0 && daysUntil <= settings.autoAnnounceDaysBefore) {
+    if (settings.autoAnnounceDaysBefore !== null && !hasSentMark(e, announceMark(e)) && daysUntil >= 0 && daysUntil <= settings.autoAnnounceDaysBefore) {
       if (claim(ctx, e.id, 'announce', 0)) {
         const result = broadcast(ctx, e.id, 'announce');
         report.announced.push(e.id + ':' + result.ok + '/' + result.targets);
-        // 案内を送った日は、同じ日のリマインドを重ねて送らない
-        continue;
       }
+      // 案内を送った日は、同じ日のリマインドを重ねて送らない
+      continue;
     }
 
-    if (settings.autoRemindDaysBefore.indexOf(daysUntil) >= 0) {
+    if (settings.autoRemindDaysBefore.indexOf(daysUntil) >= 0 && !hasSentMark(e, remindMark(e, daysUntil))) {
       if (claim(ctx, e.id, 'remind', daysUntil)) {
         pullFormResponses(ctx, e.id);
         if (broadcastTargets(ctx, e, 'remind').length === 0) {
@@ -153,8 +151,17 @@ export function runScheduler(ctx: Context, full: boolean): SchedulerReport {
     });
   }
 
-  for (const warning of ctx.settingsWarnings) {
-    if (full) ctx.log('WARN', 'settings', '', warning);
+  if (full) {
+    for (const warning of ctx.settingsWarnings) ctx.log('WARN', 'settings', '', warning);
+    // 入力不備のあるイベントは案内されないので、気づけるようにログへ残す（同じ内容は 6 時間に 1 回まで）
+    const problems: string[] = [];
+    for (const e of ctx.store.events.all()) {
+      for (const p of e.problems) problems.push('「' + (e.title || '(タイトルなし)') + '」: ' + p);
+    }
+    const fingerprint = ctx.ports.crypto.hmacSha256Hex('event-problems', problems.join('|')).slice(0, 16);
+    if (problems.length > 0 && markOnce(ctx.ports.cache, 'evprob:' + fingerprint, 21600)) {
+      for (const p of problems) ctx.log('WARN', 'event', '', p);
+    }
   }
   return report;
 }

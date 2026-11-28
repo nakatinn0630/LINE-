@@ -86,6 +86,15 @@ var LineAttendance = (() => {
       const isControl = code < 32 || code === 127 || code >= 128 && code <= 159;
       const isInvisible = code === 8203 || code === 8206 || code === 8207 || code === 65279 || code >= 8234 && code <= 8238;
       if (isInvisible) continue;
+      if (code >= 55296 && code <= 56319) {
+        const next = input.charCodeAt(i + 1);
+        if (next >= 56320 && next <= 57343) {
+          out += input.charAt(i) + input.charAt(i + 1);
+          i += 1;
+        }
+        continue;
+      }
+      if (code >= 56320 && code <= 57343) continue;
       if (isControl) {
         if (code === 10 && keepNewline) out += "\n";
         else out += " ";
@@ -171,7 +180,13 @@ var LineAttendance = (() => {
     return pad4(y) + "-" + pad2(mo) + "-" + pad2(d);
   }
   function parseTime(input) {
-    const s = toHalfWidth(String(input)).trim();
+    let s = toHalfWidth(String(input)).trim();
+    let meridiem = null;
+    if (/午後|(^|[^a-z])p\.?m\.?(?![a-z])/i.test(s)) meridiem = "pm";
+    else if (/午前|(^|[^a-z])a\.?m\.?(?![a-z])/i.test(s)) meridiem = "am";
+    if (meridiem !== null) {
+      s = s.replace(/午後|午前/g, " ").replace(/(^|[^a-z])[ap]\.?m\.?(?![a-z])/gi, "$1 ").replace(/\s+/g, " ").trim();
+    }
     let h;
     let mi;
     const colon = /(?:^|[\sT])(\d{1,2}):(\d{2})(?::\d{2})?(?=$|\s)/.exec(s);
@@ -183,6 +198,11 @@ var LineAttendance = (() => {
       if (!kanji) return null;
       h = Number(kanji[1]);
       mi = kanji[3] ? 30 : kanji[2] ? Number(kanji[2]) : 0;
+    }
+    if (meridiem !== null) {
+      if (h < 1 || h > 12) return null;
+      if (meridiem === "pm" && h < 12) h += 12;
+      if (meridiem === "am" && h === 12) h = 0;
     }
     if (h < 0 || h > 23 || mi < 0 || mi > 59) return null;
     return pad2(h) + ":" + pad2(mi);
@@ -535,6 +555,7 @@ var LineAttendance = (() => {
     "rename.ask": "新しいお名前を送信してください（{max}文字以内）。",
     "rename.done": "お名前を「{name}」に変更しました。",
     // ---- 管理者 ----
+    "admin.eventProblems": "⚠「イベント」シートに入力の不備が {count} 件あり、その行は案内されていません。スプレッドシートのメニュー「LINE出欠」→「設定とイベントを点検」で確認してください。",
     "admin.summary.heading": "【出欠集計】{when} {title}",
     "admin.summary.total": "有効メンバー {members}名 / 回答 {answered}名 / 未回答 {unanswered}名",
     "admin.summary.group": "▼{choice} {count}名",
@@ -659,6 +680,7 @@ var LineAttendance = (() => {
   }
   var FLAG_FORM_SYNC = "flag:formsync";
   var KEY_LAST_FULL_RUN = "sched:lastfull";
+  var KEY_SCHEDULER_BUSY = "sched:busy";
 
   // src/core/settings.ts
   var YES_NO = ["はい", "いいえ"];
@@ -999,7 +1021,7 @@ var LineAttendance = (() => {
         { key: "formId", header: "フォームID", width: 120, system: true },
         { key: "formPrefill", header: "フォーム事前入力URL", width: 160, system: true },
         { key: "announcedAt", header: "案内送信日時", width: 150, system: true },
-        { key: "remindedDays", header: "リマインド送信済み", width: 120, system: true },
+        { key: "sentMarks", header: "送信記録", width: 160, system: true },
         { key: "formPulledAt", header: "フォーム取込時刻", width: 120, system: true },
         { key: "formClosed", header: "フォーム締切済み", width: 110, system: true },
         { key: "createdAt", header: "作成日時", width: 150, system: true },
@@ -1085,21 +1107,38 @@ var LineAttendance = (() => {
     return parts.join("-");
   }
   var Table = class {
-    constructor(backend, def, codec, assertWritable) {
+    constructor(backend, def, codec, assertWritable, afterLoad = () => void 0) {
       __publicField(this, "backend", backend);
       __publicField(this, "def", def);
       __publicField(this, "codec", codec);
       __publicField(this, "assertWritable", assertWritable);
+      __publicField(this, "afterLoad", afterLoad);
       __publicField(this, "rows", null);
       __publicField(this, "refs", /* @__PURE__ */ new Map());
       __publicField(this, "columnIndex", {});
       __publicField(this, "width", 0);
       __publicField(this, "nextIndex", 1);
+      /** 見出しを除く全行の生の値（読み飛ばした行も含む）。 */
+      __publicField(this, "rawRows", []);
     }
     /** 読み込み済みの内容を捨てる（次に all() を呼んだとき読み直す）。 */
     invalidate() {
       this.rows = null;
       this.refs = /* @__PURE__ */ new Map();
+      this.rawRows = [];
+    }
+    /**
+     * ある列の生の値を、読み飛ばした行（必須項目が欠けた行など）も含めてすべて返す。
+     * ID を採番するときに、不完全な行に残っている番号も避けるために使う。
+     */
+    rawColumn(key) {
+      this.all();
+      const at = this.columnIndex[key];
+      if (at === void 0) return [];
+      return this.rawRows.map((cells) => {
+        var _a;
+        return String((_a = cells[at]) != null ? _a : "").trim();
+      });
     }
     /** 全行を返す（初回だけ読み込む）。 */
     all() {
@@ -1114,6 +1153,7 @@ var LineAttendance = (() => {
       this.backend.append(this.def.id, [cells]);
       rows.push(entity);
       this.refs.set(entity, { index: this.nextIndex, cells });
+      this.rawRows[this.nextIndex - 1] = cells;
       this.nextIndex += 1;
       return entity;
     }
@@ -1130,6 +1170,7 @@ var LineAttendance = (() => {
       }
       if (changes.length > 0) this.backend.update(this.def.id, ref.index, changes);
       ref.cells = cells;
+      this.rawRows[ref.index - 1] = cells;
     }
     load() {
       var _a, _b;
@@ -1164,6 +1205,8 @@ var LineAttendance = (() => {
       }
       this.rows = rows;
       this.refs = refs;
+      this.rawRows = data.slice(1).map((cells) => cells.map((c) => String(c)));
+      this.afterLoad(rows);
     }
     toCells(entity, base) {
       var _a;
@@ -1319,7 +1362,7 @@ var LineAttendance = (() => {
         formEditUrl: get("formEditUrl").trim(),
         formPrefill: get("formPrefill").trim(),
         announcedAt: get("announcedAt").trim(),
-        remindedDays: get("remindedDays").trim(),
+        sentMarks: get("sentMarks").trim(),
         formPulledAt: get("formPulledAt").trim(),
         formClosed: parseBoolean(get("formClosed")) === true,
         createdAt: get("createdAt").trim(),
@@ -1344,7 +1387,7 @@ var LineAttendance = (() => {
         formEditUrl: e.formEditUrl,
         formPrefill: e.formPrefill,
         announcedAt: e.announcedAt,
-        remindedDays: e.remindedDays,
+        sentMarks: e.sentMarks,
         formPulledAt: e.formPulledAt,
         formClosed: e.formClosed ? "はい" : "",
         createdAt: e.createdAt,
@@ -1394,10 +1437,26 @@ var LineAttendance = (() => {
       };
     }
   };
-  function readKeyValue(backend, table, valueKey) {
+  function readFresh(backend, table) {
+    return backend.readFresh ? backend.readFresh(table) : backend.read(table);
+  }
+  function flagDuplicateEventIds(events) {
+    const seen = {};
+    for (const e of events) {
+      if (e.id === "") continue;
+      if (seen[e.id]) {
+        e.problems.push(
+          "イベントID「" + e.id + "」が上の行と重複しています。行をコピーして作った場合は、コピーした行の「イベントID」を空にしてください（新しい番号が振られ、フォームや送信の記録も新しくなります）。"
+        );
+      } else {
+        seen[e.id] = true;
+      }
+    }
+  }
+  function readKeyValue(backend, table, valueKey, fresh = false) {
     var _a, _b, _c, _d, _e, _f, _g, _h;
     const def = TABLES[table];
-    const data = backend.read(table);
+    const data = fresh ? readFresh(backend, table) : backend.read(table);
     const header = ((_a = data[0]) != null ? _a : []).map((h) => String(h).trim());
     const keyHeader = (_c = (_b = def.columns[0]) == null ? void 0 : _b.header) != null ? _c : "";
     const valueHeader = (_e = (_d = def.columns.filter((c) => c.key === valueKey)[0]) == null ? void 0 : _d.header) != null ? _e : "";
@@ -1427,7 +1486,7 @@ var LineAttendance = (() => {
       const guard = () => {
         if (this.depth === 0) throw new StoreError("表への書き込みは transaction() の中で行ってください。");
       };
-      this.events = new Table(backend, TABLES.events, eventCodec, guard);
+      this.events = new Table(backend, TABLES.events, eventCodec, guard, flagDuplicateEventIds);
       this.members = new Table(backend, TABLES.members, memberCodec, guard);
       this.invites = new Table(backend, TABLES.invites, inviteCodec, guard);
       this.attendance = new Table(backend, TABLES.attendance, attendanceCodec, guard);
@@ -1458,6 +1517,10 @@ var LineAttendance = (() => {
     readSettings() {
       return readKeyValue(this.backend, "settings", "value");
     }
+    /** 「設定」シートを、キャッシュを通さずに読む（トランザクションの中で最新の値が必要なとき）。 */
+    readSettingsFresh() {
+      return readKeyValue(this.backend, "settings", "value", true);
+    }
     readMessageOverrides() {
       return readKeyValue(this.backend, "messages", "custom");
     }
@@ -1466,7 +1529,7 @@ var LineAttendance = (() => {
       var _a, _b, _c, _d, _e, _f, _g, _h;
       if (this.depth === 0) throw new StoreError("表への書き込みは transaction() の中で行ってください。");
       const def = TABLES.settings;
-      const data = this.backend.read("settings");
+      const data = readFresh(this.backend, "settings");
       const header = ((_a = data[0]) != null ? _a : []).map((h) => String(h).trim());
       const keyAt = header.indexOf((_c = (_b = def.columns[0]) == null ? void 0 : _b.header) != null ? _c : "");
       const valueAt = header.indexOf((_e = (_d = def.columns[1]) == null ? void 0 : _d.header) != null ? _e : "");
@@ -1532,6 +1595,25 @@ var LineAttendance = (() => {
         byMember[a.memberId] = a;
       }
       return order.map((id) => byMember[id]);
+    }
+    /**
+     * 次の会員ID。メンバーの行を消したあとでも同じ番号を再発行しないよう、
+     * 「出欠」「紹介コード」「紹介者ID」に残っている番号や、不完全な行の番号も含めて最大値を求める。
+     * （番号を再発行すると、消した人の回答や紹介コードが新しい人のものとして扱われてしまう。）
+     */
+    nextMemberId() {
+      return this.nextId(
+        "M",
+        this.members.rawColumn("id").concat(
+          this.members.rawColumn("referrerId"),
+          this.invites.rawColumn("issuerId"),
+          this.attendance.rawColumn("memberId")
+        )
+      );
+    }
+    /** 次のイベントID。イベントの行を消したあとでも、「出欠」に残っている番号は再発行しない。 */
+    nextEventId() {
+      return this.nextId("E", this.events.rawColumn("id").concat(this.attendance.rawColumn("eventId")));
     }
     /** 次の連番 ID（例: prefix "M" → "M0001"）。 */
     nextId(prefix, existing) {
@@ -1696,7 +1778,8 @@ var LineAttendance = (() => {
         quick = quick.concat(first.buttons.map((b) => b.action));
       } else {
         for (const c of cards) {
-          if (c.compact) quick.push(c.compact);
+          if (Array.isArray(c.compact)) quick = quick.concat(c.compact);
+          else if (c.compact) quick.push(c.compact);
         }
       }
     }
@@ -1865,6 +1948,24 @@ var LineAttendance = (() => {
       return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
     });
   }
+  function answerLimit(e) {
+    const end = eventEnd(e);
+    return e.deadline !== "" && e.deadline < end ? e.deadline : end;
+  }
+  function announceMark(e) {
+    return "A:" + e.date;
+  }
+  function remindMark(e, daysBefore) {
+    return "R" + daysBefore + ":" + e.date;
+  }
+  function hasSentMark(e, mark) {
+    return e.sentMarks.split(",").map((m) => m.trim()).indexOf(mark) >= 0;
+  }
+  function addSentMark(e, mark) {
+    const marks = e.sentMarks.split(",").map((m) => m.trim()).filter((m) => m !== "");
+    if (marks.indexOf(mark) < 0) marks.push(mark);
+    e.sentMarks = marks.join(",");
+  }
   function answerWindow(ctx, e) {
     if (!isListed(e) || e.status !== "published") return "closed";
     const now = ctx.nowMinute();
@@ -2000,9 +2101,17 @@ var LineAttendance = (() => {
   function specFor(ctx, e) {
     return buildFormSpec(ctx.settings, ctx.msg, ctx.settings.formStrategy === "single" ? null : e, ctx.today);
   }
+  function formBelongsToEarlierRow(ctx, e) {
+    if (ctx.settings.formStrategy !== "per_event" || e.formId === "") return false;
+    for (const other of ctx.store.events.all()) {
+      if (other.id === e.id) return false;
+      if (other.formId === e.formId) return true;
+    }
+    return false;
+  }
   function needsForm(ctx, e) {
     if (ctx.settings.formMode === "off") return false;
-    if (e.formId === "") return true;
+    if (e.formId === "" || formBelongsToEarlierRow(ctx, e)) return true;
     return ctx.settings.formMode === "prefill_link" && e.formPrefill === "";
   }
   function requestFormSync(ctx) {
@@ -2013,11 +2122,17 @@ var LineAttendance = (() => {
     if (!current) return null;
     if (!needsForm(ctx, current)) return current;
     return ctx.store.transaction(() => {
+      var _a;
       const e = ctx.store.eventById(eventId);
       if (!e) return null;
       if (!needsForm(ctx, e)) return e;
       const single = ctx.settings.formStrategy === "single";
-      const info = ctx.ports.forms.ensureForm(specFor(ctx, e), single ? ctx.settings.formId : e.formId);
+      let existingFormId = formBelongsToEarlierRow(ctx, e) ? "" : e.formId;
+      if (single) {
+        existingFormId = ((_a = ctx.store.readSettingsFresh().FORM_ID) != null ? _a : "").trim();
+        ctx.settings.formId = existingFormId;
+      }
+      const info = ctx.ports.forms.ensureForm(specFor(ctx, e), existingFormId);
       if (single && ctx.settings.formId !== info.formId) {
         ctx.store.writeSetting("FORM_ID", info.formId);
         ctx.settings.formId = info.formId;
@@ -2068,7 +2183,25 @@ var LineAttendance = (() => {
     });
     ctx.log("ERROR", "form", memberId, "フォームへの送信に失敗しました（" + eventId + "）: " + message);
   }
+  function discardResponse(ctx, formId, responseId, who, why) {
+    try {
+      ctx.ports.forms.deleteResponse(formId, responseId);
+    } catch (err) {
+      ctx.log("WARN", "form", who, why + "の削除に失敗しました（フォームに残っています）: " + describeError(err));
+    }
+  }
+  function responseUsedByAnotherRow(ctx, responseId, eventId, memberId) {
+    return ctx.store.attendance.all().some((a) => a.formResponseId === responseId && !(a.eventId === eventId && a.memberId === memberId));
+  }
   function pushAttendance(ctx, eventId, memberId) {
+    try {
+      return pushAttendanceUnsafe(ctx, eventId, memberId);
+    } catch (err) {
+      ctx.log("WARN", "form", memberId, "フォームへの送信を完了できませんでした（次の定期実行でやり直します）: " + describeError(err));
+      return false;
+    }
+  }
+  function pushAttendanceUnsafe(ctx, eventId, memberId) {
     if (ctx.settings.formMode !== "auto_submit") return false;
     const row = ctx.store.attendanceOf(eventId, memberId);
     if (!row || row.formSync !== "pending" && row.formSync !== "error") return false;
@@ -2106,30 +2239,29 @@ var LineAttendance = (() => {
         return false;
       }
     }
-    const committed = ctx.store.transaction(() => {
-      const fresh = ctx.store.attendanceOf(eventId, memberId);
-      if (!fresh || fresh.rev !== rev) return false;
-      fresh.formResponseId = responseId;
-      fresh.formSync = "synced";
-      fresh.formSyncNote = "";
-      ctx.store.attendance.save(fresh);
-      return true;
-    });
+    let committed;
+    let deletePrevious = false;
+    try {
+      committed = ctx.store.transaction(() => {
+        const fresh = ctx.store.attendanceOf(eventId, memberId);
+        if (!fresh || fresh.rev !== rev) return false;
+        if (fresh.formSync === "synced" || fresh.formResponseId !== previousResponseId) return false;
+        fresh.formResponseId = responseId;
+        fresh.formSync = "synced";
+        fresh.formSyncNote = "";
+        ctx.store.attendance.save(fresh);
+        deletePrevious = ctx.settings.formReplacePrevious && previousResponseId !== "" && previousResponseId !== responseId && !responseUsedByAnotherRow(ctx, previousResponseId, eventId, memberId);
+        return true;
+      });
+    } catch (err) {
+      discardResponse(ctx, formId, responseId, memberId, "記録できなかった回答");
+      throw err;
+    }
     if (!committed) {
-      try {
-        ctx.ports.forms.deleteResponse(formId, responseId);
-      } catch (err) {
-        ctx.log("WARN", "form", memberId, "古い回答の取り消しに失敗しました: " + describeError(err));
-      }
+      discardResponse(ctx, formId, responseId, memberId, "重複した回答");
       return false;
     }
-    if (ctx.settings.formReplacePrevious && previousResponseId !== "" && previousResponseId !== responseId) {
-      try {
-        ctx.ports.forms.deleteResponse(formId, previousResponseId);
-      } catch (err) {
-        ctx.log("WARN", "form", memberId, "変更前の回答の削除に失敗しました: " + describeError(err));
-      }
-    }
+    if (deletePrevious) discardResponse(ctx, formId, previousResponseId, memberId, "変更前の回答");
     return true;
   }
   function afterAnswer(ctx, eventId, memberId) {
@@ -2170,6 +2302,7 @@ var LineAttendance = (() => {
     const spec = specFor(ctx, current);
     const superseded = [];
     const ignored = [];
+    const refused = [];
     const applied = ctx.store.transaction(() => {
       var _a, _b, _c;
       const e = ctx.store.eventById(eventId);
@@ -2184,17 +2317,29 @@ var LineAttendance = (() => {
         const member = ctx.store.memberById(memberId);
         if (!member || member.status === "suspended" || member.status === "pending") continue;
         const choice = ((_b = byKey.status) != null ? _b : "").trim();
+        const logOnce = markOnce(ctx.ports.cache, "fr:" + record.id, 21600);
         if (ctx.settings.choices.indexOf(choice) < 0) {
-          ignored.push(member.id + ":「" + truncate(choice, 30) + "」");
+          if (logOnce) ignored.push(member.id + ":「" + truncate(choice, 30) + "」");
           continue;
         }
         const comment = cleanMultiline((_c = byKey.comment) != null ? _c : "", COMMENT_MAX);
-        const stamp = toSheetTimestamp(ctx.ports.clock.toLocal(record.timestampMs, ctx.settings.timeZone));
+        const local = ctx.ports.clock.toLocal(record.timestampMs, ctx.settings.timeZone);
+        const stamp = toSheetTimestamp(local);
         const existing = ctx.store.attendanceOf(e.id, member.id);
+        if (existing && existing.formResponseId === record.id) continue;
+        let refusal = "";
+        if (!isListed(e) || e.status !== "published") refusal = "受付していない開催予定";
+        else if (toMinute(local) > answerLimit(e)) refusal = "回答期限後";
+        else if (existing && !ctx.settings.allowChange) refusal = "回答の変更は不可";
+        if (refusal !== "") {
+          if (logOnce) refused.push(member.id + "「" + choice + "」" + stamp + "（" + refusal + "）");
+          continue;
+        }
         if (existing) {
-          if (existing.formResponseId === record.id) continue;
           if (existing.updatedAt > stamp) continue;
-          if (existing.formResponseId !== "" && ctx.settings.formReplacePrevious) superseded.push(existing.formResponseId);
+          if (existing.formResponseId !== "" && ctx.settings.formReplacePrevious && !responseUsedByAnotherRow(ctx, existing.formResponseId, e.id, member.id)) {
+            superseded.push(existing.formResponseId);
+          }
           existing.eventTitle = e.title;
           existing.memberName = member.name;
           existing.choice = choice;
@@ -2232,13 +2377,10 @@ var LineAttendance = (() => {
     if (ignored.length > 0) {
       ctx.log("WARN", "form", eventId, "選択肢にない回答を無視しました: " + ignored.join(" "));
     }
-    for (const responseId of superseded) {
-      try {
-        ctx.ports.forms.deleteResponse(formId, responseId);
-      } catch (err) {
-        ctx.log("WARN", "form", eventId, "変更前の回答の削除に失敗しました: " + describeError(err));
-      }
+    if (refused.length > 0) {
+      ctx.log("WARN", "form", eventId, "フォームに届いた回答を受け付けませんでした（フォームには残っています）: " + refused.join(" / "));
     }
+    for (const responseId of superseded) discardResponse(ctx, formId, responseId, eventId, "変更前の回答");
     return applied;
   }
   function maintainFormAcceptance(ctx) {
@@ -2348,24 +2490,33 @@ var LineAttendance = (() => {
       pullFormResponses(ctx, e.id);
     }
   }
+  function eventProblemWarning(ctx) {
+    const count = ctx.store.events.all().filter((e) => e.problems.length > 0).length;
+    return count === 0 ? "" : ctx.msg.t("admin.eventProblems", { count });
+  }
+  function withAdminWarning(ctx, member, views) {
+    if (member.role !== "admin") return views;
+    const warning = eventProblemWarning(ctx);
+    return warning === "" ? views : views.concat([textView(warning)]);
+  }
   function requestMissingForms(ctx, events) {
     if (events.some((e) => needsForm(ctx, e))) requestFormSync(ctx);
   }
   function showNext(ctx, member, replyToken) {
     const next = upcomingEvents(ctx)[0];
     if (!next) {
-      ctx.reply(replyToken, [textView(ctx.msg.t("event.none"))], ctx.memberMenu(member));
+      ctx.reply(replyToken, withAdminWarning(ctx, member, [textView(ctx.msg.t("event.none"))]), ctx.memberMenu(member));
       return;
     }
     refreshFromForm(ctx, [next]);
     const card = buildEventCard(ctx, next, { headingKey: "event.heading.next", member });
-    ctx.reply(replyToken, [{ kind: "card", card }], ctx.memberMenu(member));
+    ctx.reply(replyToken, withAdminWarning(ctx, member, [{ kind: "card", card }]), ctx.memberMenu(member));
     requestMissingForms(ctx, [next]);
   }
   function showList(ctx, member, replyToken) {
     const events = upcomingEvents(ctx).slice(0, ctx.settings.upcomingMax);
     if (events.length === 0) {
-      ctx.reply(replyToken, [textView(ctx.msg.t("event.none"))], ctx.memberMenu(member));
+      ctx.reply(replyToken, withAdminWarning(ctx, member, [textView(ctx.msg.t("event.none"))]), ctx.memberMenu(member));
       return;
     }
     refreshFromForm(ctx, events.slice(0, 2));
@@ -2373,7 +2524,7 @@ var LineAttendance = (() => {
       (e, i) => buildEventCard(ctx, e, { headingKey: i === 0 ? "event.heading.next" : "event.heading.upcoming", member })
     );
     const view = cards.length === 1 ? { kind: "card", card: cards[0] } : { kind: "carousel", cards };
-    ctx.reply(replyToken, [view], ctx.memberMenu(member));
+    ctx.reply(replyToken, withAdminWarning(ctx, member, [view]), ctx.memberMenu(member));
     requestMissingForms(ctx, events);
   }
   function showEvent(ctx, member, replyToken, eventId) {
@@ -2392,15 +2543,20 @@ var LineAttendance = (() => {
     const needs = (e) => e.id === "" && e.problems.length === 0;
     if (!ctx.store.events.all().some(needs)) return 0;
     return ctx.store.transaction(() => {
-      const all = ctx.store.events.all();
-      const ids = all.map((e) => e.id);
       let assigned = 0;
-      for (const e of all) {
+      for (const e of ctx.store.events.all()) {
         if (!needs(e)) continue;
-        e.id = ctx.store.nextId("E", ids);
-        ids.push(e.id);
         const stamp = ctx.stamp();
-        if (e.createdAt === "") e.createdAt = stamp;
+        e.id = ctx.store.nextEventId();
+        e.formId = "";
+        e.formUrl = "";
+        e.formEditUrl = "";
+        e.formPrefill = "";
+        e.announcedAt = "";
+        e.sentMarks = "";
+        e.formPulledAt = "";
+        e.formClosed = false;
+        e.createdAt = stamp;
         e.updatedAt = stamp;
         ctx.store.events.save(e);
         assigned += 1;
@@ -2594,7 +2750,8 @@ var LineAttendance = (() => {
   var PLACE_MAX = 100;
   var CONFIRM_VALID_MINUTES = 15;
   function showAdminMenu(ctx, replyToken) {
-    ctx.reply(replyToken, [textView(ctx.msg.t("help.admin"))], ctx.adminMenu());
+    const warning = eventProblemWarning(ctx);
+    ctx.reply(replyToken, [textView(ctx.msg.t("help.admin") + (warning === "" ? "" : "\n\n" + warning))], ctx.adminMenu());
   }
   function pickEvent(ctx, eventId) {
     var _a;
@@ -2618,8 +2775,10 @@ var LineAttendance = (() => {
     var _a;
     const { msg } = ctx;
     const e = pickEvent(ctx, eventId);
+    const warning = eventProblemWarning(ctx);
     if (!e) {
-      ctx.reply(replyToken, [textView(msg.t(eventId ? "event.notFound" : "event.none"))], ctx.adminMenu());
+      const text = msg.t(eventId ? "event.notFound" : "event.none");
+      ctx.reply(replyToken, [textView(text + (warning === "" ? "" : "\n\n" + warning))], ctx.adminMenu());
       return;
     }
     pullFormResponses(ctx, e.id);
@@ -2645,6 +2804,10 @@ var LineAttendance = (() => {
     if (e.formEditUrl !== "") {
       lines.push("");
       lines.push(msg.t("admin.summary.form", { url: e.formEditUrl }));
+    }
+    if (warning !== "") {
+      lines.push("");
+      lines.push(warning);
     }
     ctx.reply(replyToken, [textView(lines.join("\n"))], otherEventActions(ctx, "sum", e).concat(ctx.adminMenu()));
   }
@@ -2748,6 +2911,7 @@ var LineAttendance = (() => {
         const fresh = ctx.store.eventById(eventId);
         if (!fresh) return;
         fresh.announcedAt = ctx.stamp();
+        addSentMark(fresh, announceMark(fresh));
         ctx.store.events.save(fresh);
       });
     }
@@ -2800,7 +2964,7 @@ var LineAttendance = (() => {
   function askWhen(ctx, replyToken, prefix) {
     const picker = {
       type: "datetimepicker",
-      label: ctx.msg.t("button.pickDateTime"),
+      label: label(ctx.msg.t("button.pickDateTime")),
       data: "a=evwhen",
       mode: "datetime",
       min: ctx.nowMinute()
@@ -2913,7 +3077,7 @@ var LineAttendance = (() => {
     const created = store.transaction(() => {
       const stamp = ctx.stamp();
       return store.events.insert({
-        id: store.nextId("E", store.events.all().map((e) => e.id)),
+        id: store.nextEventId(),
         title: session.title,
         date: session.date,
         startTime: session.time,
@@ -2928,7 +3092,7 @@ var LineAttendance = (() => {
         formEditUrl: "",
         formPrefill: "",
         announcedAt: "",
-        remindedDays: "",
+        sentMarks: "",
         formPulledAt: "",
         formClosed: false,
         createdAt: stamp,
@@ -2978,7 +3142,7 @@ var LineAttendance = (() => {
       ctx.reply(replyToken, [textView(msg.t("admin.pending.none"))], ctx.adminMenu());
       return;
     }
-    const cards = pending.slice(0, 10).map((m) => {
+    const cards = pending.slice(0, 5).map((m) => {
       const approve = postbackAction(msg.t("button.approve"), { a: "apv", m: m.id }, msg.t("button.approve") + ": " + m.name);
       return {
         tag: msg.t("admin.pending.heading", { count: pending.length }),
@@ -2993,7 +3157,10 @@ var LineAttendance = (() => {
           { style: "primary", action: approve },
           { style: "secondary", action: postbackAction(msg.t("button.reject"), { a: "rej", m: m.id }, msg.t("button.reject") + ": " + m.name) }
         ],
-        compact: postbackAction(msg.t("button.approve") + ": " + m.name, { a: "apv", m: m.id }, msg.t("button.approve") + ": " + m.name)
+        compact: [
+          postbackAction(msg.t("button.approve") + ": " + m.name, { a: "apv", m: m.id }, msg.t("button.approve") + ": " + m.name),
+          postbackAction(msg.t("button.reject") + ": " + m.name, { a: "rej", m: m.id }, msg.t("button.reject") + ": " + m.name)
+        ]
       };
     });
     const view = cards.length === 1 ? { kind: "card", card: cards[0] } : { kind: "carousel", cards };
@@ -3186,6 +3353,12 @@ var LineAttendance = (() => {
       }
     });
   }
+  function looksLikeInviteCode(text) {
+    const code = normalizeInviteCode(text);
+    if (code.length < 4 || code.length > 20) return false;
+    const halfWidth = toHalfWidth(text).replace(/[\u2010-\u2015\u2212\u30fc\uff70]/g, "-").trim();
+    return /^[A-Za-z0-9\s-]+$/.test(halfWidth);
+  }
   function referrerOf(ctx, invite) {
     if (!invite || invite.issuerId === SYSTEM_ISSUER || invite.issuerId === "") return null;
     return ctx.store.memberById(invite.issuerId);
@@ -3219,6 +3392,13 @@ var LineAttendance = (() => {
         ctx.reply(replyToken, [textView(msg.t("cancelled")), prompt()], []);
         return;
       }
+      if (looksLikeInviteCode(text)) {
+        const again = normalizeInviteCode(text);
+        if (again === session.code || ctx.store.inviteByCode(again) !== null) {
+          askName(ctx, lineUserId, replyToken, session.code);
+          return;
+        }
+      }
       const name = cleanSingleLine(text, NAME_MAX + 1);
       if (name === "" || name.length > NAME_MAX) {
         ctx.reply(replyToken, [textView(msg.t("register.nameInvalid", { max: NAME_MAX }))], []);
@@ -3229,8 +3409,7 @@ var LineAttendance = (() => {
     }
     if (text !== null) {
       const code = normalizeInviteCode(text);
-      const looksLikeCode = code.length >= 4 && code.length <= 20 && /^[A-Za-z0-9\s-]+$/.test(toHalfWidth(text).trim());
-      if (looksLikeCode) {
+      if (looksLikeInviteCode(text)) {
         const attempts = limiter(ctx);
         if (attempts.isLocked(lineUserId)) {
           ctx.reply(replyToken, [textView(msg.t("register.locked", { minutes: LOCK_MINUTES }))], []);
@@ -3286,7 +3465,7 @@ var LineAttendance = (() => {
       const role = invite ? invite.grantsRole : "member";
       const stamp = ctx.stamp();
       const member2 = store.members.insert({
-        id: store.nextId("M", store.members.all().map((m) => m.id)),
+        id: store.nextMemberId(),
         name: finalName,
         // 管理者登録コードで登録した人は、承認制でもすぐに有効にする
         status: settings.requireApproval && role !== "admin" ? "pending" : "active",
@@ -3372,15 +3551,11 @@ var LineAttendance = (() => {
     return ctx.store.transaction(() => {
       const e = ctx.store.eventById(eventId);
       if (!e) return false;
-      if (kind === "announce") {
-        if (e.announcedAt !== "") return false;
-        e.announcedAt = ctx.stamp();
-      } else {
-        const sent = e.remindedDays.split(",").map((s) => s.trim()).filter((s) => s !== "");
-        if (sent.indexOf(String(days)) >= 0) return false;
-        sent.push(String(days));
-        e.remindedDays = sent.join(",");
-      }
+      const mark = kind === "announce" ? announceMark(e) : remindMark(e, days);
+      if (hasSentMark(e, mark)) return false;
+      if (kind === "remind" && e.announcedAt.slice(0, 10) === ctx.today) return false;
+      addSentMark(e, mark);
+      if (kind === "announce") e.announcedAt = ctx.stamp();
       ctx.store.events.save(e);
       return true;
     });
@@ -3393,14 +3568,14 @@ var LineAttendance = (() => {
     for (const e of events) {
       if (ctx.elapsedMs() > MAX_ELAPSED_MS) return;
       const daysUntil = diffDays(ctx.today, e.date);
-      if (settings.autoAnnounceDaysBefore !== null && e.announcedAt === "" && daysUntil >= 0 && daysUntil <= settings.autoAnnounceDaysBefore) {
+      if (settings.autoAnnounceDaysBefore !== null && !hasSentMark(e, announceMark(e)) && daysUntil >= 0 && daysUntil <= settings.autoAnnounceDaysBefore) {
         if (claim(ctx, e.id, "announce", 0)) {
           const result = broadcast(ctx, e.id, "announce");
           report.announced.push(e.id + ":" + result.ok + "/" + result.targets);
-          continue;
         }
+        continue;
       }
-      if (settings.autoRemindDaysBefore.indexOf(daysUntil) >= 0) {
+      if (settings.autoRemindDaysBefore.indexOf(daysUntil) >= 0 && !hasSentMark(e, remindMark(e, daysUntil))) {
         if (claim(ctx, e.id, "remind", daysUntil)) {
           pullFormResponses(ctx, e.id);
           if (broadcastTargets(ctx, e, "remind").length === 0) {
@@ -3449,14 +3624,23 @@ var LineAttendance = (() => {
         autoSend(ctx, report);
       });
     }
-    for (const warning of ctx.settingsWarnings) {
-      if (full) ctx.log("WARN", "settings", "", warning);
+    if (full) {
+      for (const warning of ctx.settingsWarnings) ctx.log("WARN", "settings", "", warning);
+      const problems = [];
+      for (const e of ctx.store.events.all()) {
+        for (const p of e.problems) problems.push("「" + (e.title || "(タイトルなし)") + "」: " + p);
+      }
+      const fingerprint = ctx.ports.crypto.hmacSha256Hex("event-problems", problems.join("|")).slice(0, 16);
+      if (problems.length > 0 && markOnce(ctx.ports.cache, "evprob:" + fingerprint, 21600)) {
+        for (const p of problems) ctx.log("WARN", "event", "", p);
+      }
     }
     return report;
   }
 
   // src/core/app.ts
   var FULL_RUN_INTERVAL_MS = 55 * 60 * 1e3;
+  var SCHEDULER_BUSY_SECONDS = 300;
   var DEDUPE_TTL_SECONDS = 30 * 60;
   var MEMBER_COMMANDS = ["next", "status", "list", "invite", "help", "rename", "cancel"];
   var ADMIN_COMMANDS = ["admin", "adminSummary", "adminAnnounce", "adminRemind", "adminCreate", "adminMembers", "adminPending"];
@@ -3790,12 +3974,17 @@ var LineAttendance = (() => {
       const last = Number((_a = cache.get(KEY_LAST_FULL_RUN)) != null ? _a : "0") || 0;
       const full = force || nowMs - last >= FULL_RUN_INTERVAL_MS;
       if (!pending && !full) return emptyReport();
-      cache.remove(FLAG_FORM_SYNC);
-      if (full) cache.put(KEY_LAST_FULL_RUN, String(nowMs), 21600);
-      const ctx = new Context(this.ports);
-      const report = runScheduler(ctx, full);
-      if (report.syncRemaining > 0 || report.syncFailed > 0) requestFormSync(ctx);
-      return report;
+      if (!force && !markOnce(cache, KEY_SCHEDULER_BUSY, SCHEDULER_BUSY_SECONDS)) return emptyReport();
+      try {
+        cache.remove(FLAG_FORM_SYNC);
+        if (full) cache.put(KEY_LAST_FULL_RUN, String(nowMs), 21600);
+        const ctx = new Context(this.ports);
+        const report = runScheduler(ctx, full);
+        if (report.syncRemaining > 0 || report.syncFailed > 0) requestFormSync(ctx);
+        return report;
+      } finally {
+        if (!force) cache.remove(KEY_SCHEDULER_BUSY);
+      }
     }
     // ------------------------------------------------------------------
     // 管理者の操作（スプレッドシートのメニューなど）
@@ -3853,6 +4042,7 @@ var LineAttendance = (() => {
       ensureEventIds(ctx);
       const next = upcomingEvents(ctx).filter((e) => answerWindow(ctx, e) === "open")[0];
       if (!next) return null;
+      if (kind === "remind") pullFormResponses(ctx, next.id);
       return { eventId: next.id, label: eventLabel(ctx, next), targets: broadcastTargets(ctx, next, kind).length };
     }
     /** 案内またはリマインドを送信する。 */
@@ -3863,6 +4053,7 @@ var LineAttendance = (() => {
       } catch (err) {
         ctx.log("ERROR", "form", eventId, "フォームの用意に失敗しました: " + describeError(err));
       }
+      if (kind === "remind") pullFormResponses(ctx, eventId);
       return broadcast(ctx, eventId, kind);
     }
   };
@@ -4084,6 +4275,11 @@ var LineAttendance = (() => {
       const lock = LockService.getScriptLock();
       if (!lock.tryLock(LOCK_WAIT_MS)) throw new LockTimeoutError();
       try {
+        try {
+          SpreadsheetApp.flush();
+        } catch (err) {
+          console.warn("ロック取得直後の flush に失敗しました: " + String(err));
+        }
         return fn();
       } finally {
         try {
@@ -4212,7 +4408,10 @@ var LineAttendance = (() => {
     if (Object.prototype.toString.call(value) === "[object Date]") {
       const date = value;
       if (isNaN(date.getTime())) return "";
-      return Utilities.formatDate(date, timeZone, "yyyy-MM-dd HH:mm:ss");
+      const text = Utilities.formatDate(date, timeZone, "yyyy-MM-dd HH:mm:ss");
+      if (text.slice(0, 10) === "1899-12-30") return text.slice(11);
+      if (text.slice(11) === "00:00:00") return text.slice(0, 10);
+      return text;
     }
     return String(value);
   }
@@ -4303,6 +4502,10 @@ var LineAttendance = (() => {
       if (json.length <= CONFIG_CACHE_MAX_CHARS) this.cache.put(key, json, CONFIG_CACHE_SECONDS);
       return data;
     }
+    readFresh(table) {
+      if (this.cacheable(table)) this.cache.remove(configCacheKey(table));
+      return this.inner.read(table);
+    }
     append(table, rows) {
       this.inner.append(table, rows);
       if (this.cacheable(table)) this.cache.remove(configCacheKey(table));
@@ -4339,8 +4542,14 @@ var LineAttendance = (() => {
     const header = headerOf(sheet);
     const missing = def.columns.filter((c) => header.indexOf(c.header) < 0);
     ensureSize(sheet, 2, header.length + missing.length);
-    sheet.getRange(1, 1, sheet.getMaxRows(), sheet.getMaxColumns()).setNumberFormat("@");
+    const lastRow = sheet.getLastRow();
+    if (lastRow <= 1) {
+      sheet.getRange(1, 1, sheet.getMaxRows(), sheet.getMaxColumns()).setNumberFormat("@");
+    } else if (sheet.getMaxRows() > lastRow) {
+      sheet.getRange(lastRow + 1, 1, sheet.getMaxRows() - lastRow, sheet.getMaxColumns()).setNumberFormat("@");
+    }
     if (missing.length > 0) {
+      sheet.getRange(1, header.length + 1, sheet.getMaxRows(), missing.length).setNumberFormat("@");
       sheet.getRange(1, header.length + 1, 1, missing.length).setValues([missing.map((c) => c.header)]);
     }
     sheet.setFrozenRows(1);
@@ -4756,11 +4965,12 @@ var LineAttendance = (() => {
     lines.push("コードを更新した場合は、「デプロイを管理」で既存のデプロイを新しいバージョンに更新してください。");
     return lines;
   }
-  function applyWebhook(runtime, webAppUrl, key) {
+  function applyWebhook(runtime, webAppUrl, key, onAccepted = () => void 0) {
     const client = lineClient(runtime);
     const url = webhookUrlWithKey(webAppUrl, key);
     let lines = [];
     client.setWebhookEndpoint(url);
+    onAccepted();
     lines.push("LINE に Webhook URL を設定しました。");
     try {
       lines = lines.concat(verifyWebhook(client, url));
@@ -4813,13 +5023,17 @@ var LineAttendance = (() => {
       if (!confirm("Webhook の鍵を再発行", "新しい鍵を発行し、LINE の Webhook URL を更新します。よろしいですか？")) return;
       const store = PropertiesService.getScriptProperties();
       const key = new GasRandom().hex(16);
-      store.setProperty(PROP.webhookKey, key);
       const webAppUrl = store.getProperty(PROP.webAppUrl);
       if (!webAppUrl || !store.getProperty(PROP.accessToken)) {
-        notify("Webhook の鍵を再発行", ["鍵を再発行しました。続けて「③ Webhook URL を LINE に設定」を実行してください。"]);
+        store.setProperty(PROP.webhookKey, key);
+        notify("Webhook の鍵を再発行", [
+          "鍵を再発行しました。",
+          "⚠ このままでは LINE からのメッセージが届きません。続けて「③ Webhook URL を LINE に設定」を実行してください。"
+        ]);
         return;
       }
-      notify("Webhook の鍵を再発行", ["鍵を再発行しました。"].concat(applyWebhook(runtime, webAppUrl, key)));
+      const lines = applyWebhook(runtime, webAppUrl, key, () => store.setProperty(PROP.webhookKey, key));
+      notify("Webhook の鍵を再発行", ["鍵を再発行しました。"].concat(lines));
     });
   }
   function menuConnectionTest() {

@@ -36,6 +36,32 @@ export function upcomingEvents(ctx: Context): CommunityEvent[] {
     });
 }
 
+/** 回答を受け付ける最終時刻（回答期限。無ければ開催終了。期限が開催終了より後なら開催終了）。 */
+export function answerLimit(e: CommunityEvent): string {
+  const end = eventEnd(e);
+  return e.deadline !== '' && e.deadline < end ? e.deadline : end;
+}
+
+/** 案内を送った記録（開催日ごと）。 */
+export function announceMark(e: CommunityEvent): string {
+  return 'A:' + e.date;
+}
+
+/** N 日前のリマインドを送った記録（開催日ごと）。 */
+export function remindMark(e: CommunityEvent, daysBefore: number): string {
+  return 'R' + daysBefore + ':' + e.date;
+}
+
+export function hasSentMark(e: CommunityEvent, mark: string): boolean {
+  return e.sentMarks.split(',').map((m) => m.trim()).indexOf(mark) >= 0;
+}
+
+export function addSentMark(e: CommunityEvent, mark: string): void {
+  const marks = e.sentMarks.split(',').map((m) => m.trim()).filter((m) => m !== '');
+  if (marks.indexOf(mark) < 0) marks.push(mark);
+  e.sentMarks = marks.join(',');
+}
+
 export type AnswerWindow = 'open' | 'closed' | 'deadline' | 'ended';
 
 /** いま回答を受け付けられるか。 */

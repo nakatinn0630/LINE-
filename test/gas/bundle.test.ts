@@ -312,9 +312,9 @@ describe('スプレッドシートと Google フォームを使った一連の�
     expect(list).toContain('2027/1/15(金) 18:30〜');
     expect(list).toContain('回答期限: 2027/1/10(日) 12:00');
     expect(list).toContain('（定員20名）');
-    // システムが ID を書き込むときに、読み取った値を文字列（書式なしテキスト）にそろえて書き戻す
+    // システムが ID を書き込むときに、表記が変わる値は文字列（書式なしテキスト）にそろえて書き戻す
     expect(sheet.cell(row, sheet.columnIndex('イベントID')).value).toBe('E0002');
-    expect(sheet.cell(row, sheet.columnIndex('開催日')).value).toBe('2027-01-15');
+    expect(sheet.cell(row, sheet.columnIndex('開催日')).value).toBeInstanceOf(Date);
     expect(sheet.cell(row, sheet.columnIndex('開始時刻')).value).toBe('18:30');
     // 表記が変わらないセル（定員）は書き戻さないので、入力されたときの型のまま
     expect(sheet.cell(row, sheet.columnIndex('定員')).value).toBe(20);
@@ -383,6 +383,71 @@ describe('スプレッドシートと Google フォームを使った一連の�
     expect(last).toMatchObject({ 名前: '山田 花子', 状態: '有効' });
     expect(typeof last?.['登録日時']).toBe('string');
     expect(sheet.getMaxRows()).toBe(rows);
+  });
+
+  it('日付型のセルに入った回答期限・有効期限も、「その日いっぱい」として扱う', () => {
+    const w = ready();
+    const events = w.book().sheet('イベント');
+    events.typeRow({ タイトル: 'A会', 開催日: '2026/12/20', 回答期限: '2026/12/17' }); // 書式なしテキストのセル
+    const row = events.getLastRow() + 1;
+    events.getRange(row, 1, 1, 26).setNumberFormat('General'); // 日付型になるセル
+    events.typeRow({ タイトル: 'B会', 開催日: '2026/12/21', 回答期限: '2026/12/17', 開始時刻: '0:00' });
+    expect(events.cell(row, events.columnIndex('回答期限')).value).toBeInstanceOf(Date);
+
+    const list = w.driver.say(ADMIN, '今後の予定');
+    expect(list.split('\n').filter((l) => /回答期限/.test(l))).toEqual(['回答期限: 12/17(木) 23:59', '回答期限: 12/17(木) 23:59']);
+    // 0:00 開始（時刻だけのセル）も読み取れる
+    expect(list).toContain('12/21(月) 00:00〜');
+
+    // 紹介コードの有効期限も同じ
+    const invites = w.book().sheet('紹介コード');
+    const inviteRow = invites.getLastRow() + 1;
+    invites.getRange(inviteRow, 1, 1, 26).setNumberFormat('General');
+    invites.typeRow({ コード: 'PARTY2026', 発行者ID: 'M0001', 付与権限: 'メンバー', 最大利用回数: '0', 有効期限: '2026/12/01', 状態: '有効' });
+    w.clock.set('2026-12-01T22:00:00');
+    w.driver.follow(ALICE, 'はなこ');
+    expect(w.driver.say(ALICE, 'PARTY2026')).toContain('紹介コードを確認しました');
+  });
+
+  it('初期セットアップをやり直しても、すでに入力されている日付型のセルを壊さない', () => {
+    const w = ready();
+    const events = w.book().sheet('イベント');
+    const row = events.getLastRow() + 1;
+    events.getRange(row, 1, 1, 26).setNumberFormat('General');
+    events.typeRow({ タイトル: '新年会', 開催日: '2027/1/15', 開始時刻: '18:30' });
+    expect(events.cell(row, events.columnIndex('開催日')).value).toBeInstanceOf(Date);
+
+    w.call('setup');
+    expect(events.cell(row, events.columnIndex('開催日')).value).toBeInstanceOf(Date);
+    expect(w.driver.say(ADMIN, '今後の予定')).toContain('2027/1/15(金) 18:30〜');
+    // これから書き込まれる空の行は、書式なしテキストになっている
+    expect(events.cell(events.getLastRow() + 1, 1).format).toBe('@');
+  });
+
+  it('「設定」シートの行が増減した直後でも、システムは正しい行に書き込む', () => {
+    const w = ready();
+    editSetting(w, 'FORM_STRATEGY', '共通フォーム');
+    w.driver.say(ADMIN, '次回'); // 設定がキャッシュされる
+    // 管理者が「設定」シートの先頭付近の行を削除した（行の削除では onEdit は動かない）
+    const settings = w.book().sheet('設定');
+    settings.deleteRows(2, 1);
+    w.driver.say(ADMIN, '出席');
+    w.call('runScheduler');
+
+    const form = w.forms.all()[0];
+    const rows = settings.records();
+    expect(rows.filter((r) => r['キー'] === 'FORM_ID')[0]).toMatchObject({ 値: form?.id });
+    expect(rows.filter((r) => r['キー'] === 'FORM_REPLACE_PREVIOUS')[0]).toMatchObject({ 値: 'はい' });
+    expect(rows.filter((r) => r['値'] === form?.id)).toHaveLength(1);
+
+    // メニューからの書き込み（ベーシック ID の記録）も同じ
+    w.driver.say(ADMIN, 'メニュー'); // 設定がキャッシュされる
+    settings.deleteRows(2, 1);
+    w.line.botInfo.basicId = '@newbasic';
+    w.call('menuConnectionTest');
+    const after = settings.records();
+    expect(after.filter((r) => r['キー'] === 'LINE_BOT_BASIC_ID')[0]).toMatchObject({ 値: '@newbasic' });
+    expect(after.filter((r) => r['値'] === '@newbasic')).toHaveLength(1);
   });
 
   it('利用者が送った「=」で始まる文字列は、数式としてではなく文字として保存される', () => {
@@ -653,6 +718,22 @@ describe('スプレッドシートのメニュー', () => {
     const sent = w.line.sent.length;
     w.post(body, oldKey);
     expect(w.line.sent.length).toBe(sent);
+  });
+
+  it('鍵の再発行で LINE 側の更新に失敗したら、鍵は変えない（古い URL のメッセージを捨てない）', () => {
+    const w = ready();
+    w.ui.answers.push('https://script.google.com/macros/s/AKfycbx_TEST/exec');
+    w.call('menuSetWebhook');
+    const oldKey = w.props.WEBHOOK_KEY ?? '';
+    const oldUrl = w.line.webhookEndpoint;
+
+    w.line.failNext['/v2/bot/channel/webhook/endpoint'] = [500];
+    w.call('menuRotateWebhookKey');
+    expect(w.ui.last().message).toContain('処理に失敗しました');
+    expect(w.props.WEBHOOK_KEY).toBe(oldKey);
+    expect(w.line.webhookEndpoint).toBe(oldUrl);
+    // LINE は古い URL のまま送ってくるが、鍵が変わっていないので届く
+    expect(w.driver.say(ADMIN, '次回')).toContain('12月定例会');
   });
 
   it('接続テストと点検で、現在の状態を確認できる', () => {

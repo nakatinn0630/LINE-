@@ -65,18 +65,34 @@ export class Table<T extends object> {
   private columnIndex: Record<string, number> = {};
   private width = 0;
   private nextIndex = 1;
+  /** 見出しを除く全行の生の値（読み飛ばした行も含む）。 */
+  private rawRows: string[][] = [];
 
   constructor(
     private readonly backend: TableBackend,
     private readonly def: TableDef,
     private readonly codec: Codec<T>,
     private readonly assertWritable: () => void,
+    /** 読み込んだ直後に、行どうしの関係（重複など）を検査するための処理。 */
+    private readonly afterLoad: (rows: T[]) => void = () => undefined,
   ) {}
 
   /** 読み込み済みの内容を捨てる（次に all() を呼んだとき読み直す）。 */
   invalidate(): void {
     this.rows = null;
     this.refs = new Map();
+    this.rawRows = [];
+  }
+
+  /**
+   * ある列の生の値を、読み飛ばした行（必須項目が欠けた行など）も含めてすべて返す。
+   * ID を採番するときに、不完全な行に残っている番号も避けるために使う。
+   */
+  rawColumn(key: string): string[] {
+    this.all();
+    const at = this.columnIndex[key];
+    if (at === undefined) return [];
+    return this.rawRows.map((cells) => String(cells[at] ?? '').trim());
   }
 
   /** 全行を返す（初回だけ読み込む）。 */
@@ -93,6 +109,7 @@ export class Table<T extends object> {
     this.backend.append(this.def.id, [cells]);
     rows.push(entity);
     this.refs.set(entity, { index: this.nextIndex, cells });
+    this.rawRows[this.nextIndex - 1] = cells;
     this.nextIndex += 1;
     return entity;
   }
@@ -109,6 +126,7 @@ export class Table<T extends object> {
     }
     if (changes.length > 0) this.backend.update(this.def.id, ref.index, changes);
     ref.cells = cells;
+    this.rawRows[ref.index - 1] = cells;
   }
 
   private load(): void {
@@ -143,6 +161,8 @@ export class Table<T extends object> {
     }
     this.rows = rows;
     this.refs = refs;
+    this.rawRows = data.slice(1).map((cells) => cells.map((c) => String(c)));
+    this.afterLoad(rows);
   }
 
   private toCells(entity: T, base: string[]): string[] {
@@ -307,7 +327,7 @@ const eventCodec: Codec<CommunityEvent> = {
       formEditUrl: get('formEditUrl').trim(),
       formPrefill: get('formPrefill').trim(),
       announcedAt: get('announcedAt').trim(),
-      remindedDays: get('remindedDays').trim(),
+      sentMarks: get('sentMarks').trim(),
       formPulledAt: get('formPulledAt').trim(),
       formClosed: parseBoolean(get('formClosed')) === true,
       createdAt: get('createdAt').trim(),
@@ -332,7 +352,7 @@ const eventCodec: Codec<CommunityEvent> = {
       formEditUrl: e.formEditUrl,
       formPrefill: e.formPrefill,
       announcedAt: e.announcedAt,
-      remindedDays: e.remindedDays,
+      sentMarks: e.sentMarks,
       formPulledAt: e.formPulledAt,
       formClosed: e.formClosed ? 'はい' : '',
       createdAt: e.createdAt,
@@ -383,10 +403,34 @@ const attendanceCodec: Codec<Attendance> = {
   },
 };
 
+/** 最新の内容を読む（キャッシュを持つ実装では、キャッシュを通さずに読む）。 */
+function readFresh(backend: TableBackend, table: TableId): string[][] {
+  return backend.readFresh ? backend.readFresh(table) : backend.read(table);
+}
+
+/**
+ * イベントID が重複している行に、入力不備の印を付ける（行をコピーして次の開催予定を作ったときに起きる）。
+ * 上にある行を正とし、下の行は公開しない。どちらが正しいかをプログラムは判断できないので、
+ * 勝手に番号を振り直すことはせず、「設定とイベントを点検」で管理者に知らせる。
+ */
+function flagDuplicateEventIds(events: CommunityEvent[]): void {
+  const seen: Record<string, boolean> = {};
+  for (const e of events) {
+    if (e.id === '') continue;
+    if (seen[e.id]) {
+      e.problems.push(
+        'イベントID「' + e.id + '」が上の行と重複しています。行をコピーして作った場合は、コピーした行の「イベントID」を空にしてください（新しい番号が振られ、フォームや送信の記録も新しくなります）。',
+      );
+    } else {
+      seen[e.id] = true;
+    }
+  }
+}
+
 /** 見出し「キー」「値」形式の表を キー→値 の連想配列として読む。 */
-function readKeyValue(backend: TableBackend, table: TableId, valueKey: string): Record<string, string> {
+function readKeyValue(backend: TableBackend, table: TableId, valueKey: string, fresh = false): Record<string, string> {
   const def = TABLES[table];
-  const data = backend.read(table);
+  const data = fresh ? readFresh(backend, table) : backend.read(table);
   const header = (data[0] ?? []).map((h) => String(h).trim());
   const keyHeader = def.columns[0]?.header ?? '';
   const valueHeader = def.columns.filter((c) => c.key === valueKey)[0]?.header ?? '';
@@ -419,7 +463,7 @@ export class Store {
     const guard = (): void => {
       if (this.depth === 0) throw new StoreError('表への書き込みは transaction() の中で行ってください。');
     };
-    this.events = new Table(backend, TABLES.events, eventCodec, guard);
+    this.events = new Table(backend, TABLES.events, eventCodec, guard, flagDuplicateEventIds);
     this.members = new Table(backend, TABLES.members, memberCodec, guard);
     this.invites = new Table(backend, TABLES.invites, inviteCodec, guard);
     this.attendance = new Table(backend, TABLES.attendance, attendanceCodec, guard);
@@ -454,6 +498,11 @@ export class Store {
     return readKeyValue(this.backend, 'settings', 'value');
   }
 
+  /** 「設定」シートを、キャッシュを通さずに読む（トランザクションの中で最新の値が必要なとき）。 */
+  readSettingsFresh(): Record<string, string> {
+    return readKeyValue(this.backend, 'settings', 'value', true);
+  }
+
   readMessageOverrides(): Record<string, string> {
     return readKeyValue(this.backend, 'messages', 'custom');
   }
@@ -462,7 +511,8 @@ export class Store {
   writeSetting(key: string, value: string): void {
     if (this.depth === 0) throw new StoreError('表への書き込みは transaction() の中で行ってください。');
     const def = TABLES.settings;
-    const data = this.backend.read('settings');
+    // 行の位置を決めるので、必ず最新の内容を読む（古い写しを使うと、行の追加・削除のあとに別の行へ書いてしまう）
+    const data = readFresh(this.backend, 'settings');
     const header = (data[0] ?? []).map((h) => String(h).trim());
     const keyAt = header.indexOf(def.columns[0]?.header ?? '');
     const valueAt = header.indexOf(def.columns[1]?.header ?? '');
@@ -537,6 +587,27 @@ export class Store {
       byMember[a.memberId] = a;
     }
     return order.map((id) => byMember[id] as Attendance);
+  }
+
+  /**
+   * 次の会員ID。メンバーの行を消したあとでも同じ番号を再発行しないよう、
+   * 「出欠」「紹介コード」「紹介者ID」に残っている番号や、不完全な行の番号も含めて最大値を求める。
+   * （番号を再発行すると、消した人の回答や紹介コードが新しい人のものとして扱われてしまう。）
+   */
+  nextMemberId(): string {
+    return this.nextId(
+      'M',
+      this.members.rawColumn('id').concat(
+        this.members.rawColumn('referrerId'),
+        this.invites.rawColumn('issuerId'),
+        this.attendance.rawColumn('memberId'),
+      ),
+    );
+  }
+
+  /** 次のイベントID。イベントの行を消したあとでも、「出欠」に残っている番号は再発行しない。 */
+  nextEventId(): string {
+    return this.nextId('E', this.events.rawColumn('id').concat(this.attendance.rawColumn('eventId')));
   }
 
   /** 次の連番 ID（例: prefix "M" → "M0001"）。 */

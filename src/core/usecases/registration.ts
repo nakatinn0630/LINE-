@@ -85,6 +85,17 @@ export function onUnfollow(ctx: Context, lineUserId: string): void {
   });
 }
 
+/**
+ * 紹介コードらしい文字列か（英数字 4〜20 文字。区切りのハイフンや空白は入っていてもよい）。
+ * 日本語入力で打たれやすい長音記号「ー」や全角のダッシュ類も、ハイフンとして扱う。
+ */
+export function looksLikeInviteCode(text: string): boolean {
+  const code = normalizeInviteCode(text);
+  if (code.length < 4 || code.length > 20) return false;
+  const halfWidth = toHalfWidth(text).replace(/[\u2010-\u2015\u2212\u30fc\uff70]/g, '-').trim();
+  return /^[A-Za-z0-9\s-]+$/.test(halfWidth);
+}
+
 function referrerOf(ctx: Context, invite: Invite | null): Member | null {
   if (!invite || invite.issuerId === SYSTEM_ISSUER || invite.issuerId === '') return null;
   return ctx.store.memberById(invite.issuerId);
@@ -124,6 +135,14 @@ export function onNonMemberMessage(ctx: Context, lineUserId: string, replyToken:
       ctx.reply(replyToken, [textView(msg.t('cancelled')), prompt()], []);
       return;
     }
+    // 紹介コードをもう一度送ってしまった場合は、名前としては受け取らずに聞き直す
+    if (looksLikeInviteCode(text)) {
+      const again = normalizeInviteCode(text);
+      if (again === session.code || ctx.store.inviteByCode(again) !== null) {
+        askName(ctx, lineUserId, replyToken, session.code);
+        return;
+      }
+    }
     const name = cleanSingleLine(text, NAME_MAX + 1);
     if (name === '' || name.length > NAME_MAX) {
       ctx.reply(replyToken, [textView(msg.t('register.nameInvalid', { max: NAME_MAX }))], []);
@@ -136,8 +155,7 @@ export function onNonMemberMessage(ctx: Context, lineUserId: string, replyToken:
   if (text !== null) {
     // 紹介コードらしい文字列（英数字とハイフン・空白だけ）のときだけ、コードとして照合する
     const code = normalizeInviteCode(text);
-    const looksLikeCode = code.length >= 4 && code.length <= 20 && /^[A-Za-z0-9\s-]+$/.test(toHalfWidth(text).trim());
-    if (looksLikeCode) {
+    if (looksLikeInviteCode(text)) {
       const attempts = limiter(ctx);
       if (attempts.isLocked(lineUserId)) {
         ctx.reply(replyToken, [textView(msg.t('register.locked', { minutes: LOCK_MINUTES }))], []);
@@ -212,7 +230,7 @@ export function completeRegistration(
     const role = invite ? invite.grantsRole : 'member';
     const stamp = ctx.stamp();
     const member = store.members.insert({
-      id: store.nextId('M', store.members.all().map((m) => m.id)),
+      id: store.nextMemberId(),
       name: finalName,
       // 管理者登録コードで登録した人は、承認制でもすぐに有効にする
       status: settings.requireApproval && role !== 'admin' ? 'pending' : 'active',

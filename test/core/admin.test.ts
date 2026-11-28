@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
-import { ADMIN, ALICE, BOB, CAROL, addEvent, bootstrapAdmin, community, join, newDriver } from '../helpers';
+import { ADMIN, ALICE, BOB, CAROL, addEvent, bootstrapAdmin, codeIn, community, join, newDriver } from '../helpers';
 
 describe('管理者の機能', () => {
   it('メンバーは管理者のコマンドもボタンも使えない', () => {
@@ -189,6 +189,40 @@ describe('管理者の機能', () => {
     expect(list).toContain('【メンバー】有効 3名 / 承認待ち 0名 / 停止・ブロック 0名');
     expect(list).toContain('管理 太郎★（紹介: なし）');
     expect(list).toContain('山田 花子（紹介: 管理 太郎）');
+  });
+
+  it('テキスト表示でも、承認待ちが複数いるときに 1 人ずつ承認・見送りを選べる', () => {
+    const d = newDriver();
+    d.world.tables.setSetting('REQUIRE_APPROVAL', 'はい');
+    d.world.tables.setSetting('MESSAGE_STYLE', 'テキスト');
+    bootstrapAdmin(d);
+    for (const [id, name] of [[ALICE, '山田 花子'], [BOB, '佐藤 次郎']] as const) {
+      const code = codeIn(d.say(ADMIN, '招待'));
+      d.follow(id);
+      d.say(id, code);
+      d.say(id, name);
+    }
+    const list = d.say(ADMIN, '承認待ち');
+    expect(list).toContain('山田 花子');
+    expect(list).toContain('佐藤 次郎');
+    const labels = d.actions(ADMIN).map((a) => a.label);
+    expect(labels).toContain('承認する: 山田 花子');
+    expect(labels).toContain('見送る: 山田 花子');
+    expect(labels).toContain('承認する: 佐藤 次郎');
+    expect(labels).toContain('見送る: 佐藤 次郎');
+    expect(d.tap(ADMIN, '見送る: 佐藤 次郎')).toContain('佐藤 次郎さんの登録を見送りました');
+    d.say(ADMIN, '承認待ち');
+    expect(d.tap(ADMIN, '承認する')).toContain('山田 花子さんを承認しました');
+    expect(d.world.tables.rows('members').map((m) => m['状態'])).toEqual(['有効', '有効', '停止']);
+  });
+
+  it('日時選択ボタンの名前を長い文面に差し替えても、LINE の上限に収まる', () => {
+    const d = newDriver();
+    d.world.tables.setMessage('button.pickDateTime', 'ここを押してカレンダーから開催する日時を選んでください');
+    bootstrapAdmin(d);
+    d.say(ADMIN, 'イベント登録');
+    expect(d.say(ADMIN, '12月定例会')).toContain('開催日時を指定してください');
+    expect(d.actions(ADMIN)[0]?.label.length).toBeLessThanOrEqual(20);
   });
 
   it('スプレッドシートのメニューからも案内を送信できる', () => {

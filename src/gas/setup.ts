@@ -46,9 +46,18 @@ function ensureTable(ss: Spreadsheet, def: TableDef): boolean {
   const header = headerOf(sheet);
   const missing = def.columns.filter((c) => header.indexOf(c.header) < 0);
   ensureSize(sheet, 2, header.length + missing.length);
-  // シート全体を書式なしテキストにする（"0012" や "2026-12-10" が数値・日付に変換されないように）
-  sheet.getRange(1, 1, sheet.getMaxRows(), sheet.getMaxColumns()).setNumberFormat('@');
+  // 書式なしテキストにする（"0012" や "2026-12-10" が数値・日付に変換されないように）。
+  // すでにデータが入っているセルの書式は変えない。日付型のセルを書式なしテキストにすると、
+  // 日付が通し番号（46001 など）に変わって読めなくなるおそれがあるため、空いている範囲だけを対象にする
+  const lastRow = sheet.getLastRow();
+  if (lastRow <= 1) {
+    sheet.getRange(1, 1, sheet.getMaxRows(), sheet.getMaxColumns()).setNumberFormat('@');
+  } else if (sheet.getMaxRows() > lastRow) {
+    sheet.getRange(lastRow + 1, 1, sheet.getMaxRows() - lastRow, sheet.getMaxColumns()).setNumberFormat('@');
+  }
   if (missing.length > 0) {
+    // 新しく足す列は空なので、列全体を書式なしテキストにしてから見出しを書く
+    sheet.getRange(1, header.length + 1, sheet.getMaxRows(), missing.length).setNumberFormat('@');
     sheet.getRange(1, header.length + 1, 1, missing.length).setValues([missing.map((c) => c.header)]);
   }
   sheet.setFrozenRows(1);

@@ -65,6 +65,7 @@ export class FakeRange {
   }
 
   getValues(): CellValue[][] {
+    this.sheet.noteRead();
     const out: CellValue[][] = [];
     for (let r = 0; r < this.numRows; r++) {
       const row: CellValue[] = [];
@@ -90,6 +91,10 @@ export class FakeRange {
   setNumberFormat(format: string): this {
     this.each((cell) => {
       cell.format = format;
+      // 日付型のセルを書式なしテキストにすると、日付ではなく通し番号（1899-12-30 からの日数）として扱われる
+      if (format === '@' && cell.value instanceof Date) {
+        cell.value = Math.round((cell.value.getTime() - Date.UTC(1899, 11, 30)) / 86400000);
+      }
     });
     this.sheet.touch();
     return this;
@@ -146,6 +151,15 @@ export class FakeSheet {
 
   touch(): void {
     this.owner.app.dirty = true;
+  }
+
+  /** 読み込みが行われたことを記録する（ロック取得後は、読み込みの前に flush が必要）。 */
+  noteRead(): void {
+    const app = this.owner.app;
+    if (app.lockHeld && !app.flushedSinceLock && !app.readBeforeFlush) {
+      app.readBeforeFlush = true;
+      app.onViolation('ロックを取得したあと、SpreadsheetApp.flush() を呼ぶ前にシートを読んでいます');
+    }
   }
 
   cell(row: number, column: number): Cell {
@@ -434,6 +448,11 @@ export class FakeSpreadsheetApp {
   timeZone = 'Asia/Tokyo';
   /** flush されていない書き込みがあるか。 */
   dirty = false;
+  /** スクリプトロックを保持しているか、保持してから flush したか。 */
+  lockHeld = false;
+  flushedSinceLock = false;
+  readBeforeFlush = false;
+  onViolation: (message: string) => void = () => undefined;
   /** 数式として書き込まれてしまった値（あってはならない）。 */
   readonly formulas: string[] = [];
   openCount = 0;
@@ -478,6 +497,7 @@ export class FakeSpreadsheetApp {
 
   flush(): void {
     this.dirty = false;
+    this.flushedSinceLock = true;
   }
 
   newDataValidation(): { requireValueInList(v: string[], d?: boolean): unknown; setAllowInvalid(a: boolean): unknown; build(): { values: string[] } } {
@@ -946,6 +966,7 @@ export function loadBundle(startLocal = '2026-11-28T10:00:00'): GasWorld {
   const logs: { level: string; text: string }[] = [];
   const violations: string[] = [];
   const lock = { busy: false };
+  sheets.onViolation = (message) => violations.push(message);
 
   // new Date() と Date.now() が代役の時計に従うようにする
   const RealDate = Date;
@@ -1005,11 +1026,15 @@ export function loadBundle(startLocal = '2026-11-28T10:00:00'): GasWorld {
         tryLock: (_ms: number) => {
           if (lock.busy || held) return false;
           held = true;
+          sheets.lockHeld = true;
+          sheets.flushedSinceLock = false;
+          sheets.readBeforeFlush = false;
           return true;
         },
         releaseLock: () => {
           if (held && sheets.dirty) violations.push('ロックを解放する前に SpreadsheetApp.flush() を呼んでいません');
           held = false;
+          sheets.lockHeld = false;
         },
         hasLock: () => held,
       }),

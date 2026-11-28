@@ -41,7 +41,18 @@ export function parseDate(input: string): string | null {
 
 /** "19:00" / "19:00:00" / "19時" / "19時30分" / "19時半" / "1899-12-30 19:00:00" を "HH:mm" にする。 */
 export function parseTime(input: string): string | null {
-  const s = toHalfWidth(String(input)).trim();
+  let s = toHalfWidth(String(input)).trim();
+  // 「午後 7:00」「PM 7:30」「7:30pm」のような 12 時間表記
+  let meridiem: 'am' | 'pm' | null = null;
+  if (/午後|(^|[^a-z])p\.?m\.?(?![a-z])/i.test(s)) meridiem = 'pm';
+  else if (/午前|(^|[^a-z])a\.?m\.?(?![a-z])/i.test(s)) meridiem = 'am';
+  if (meridiem !== null) {
+    s = s
+      .replace(/午後|午前/g, ' ')
+      .replace(/(^|[^a-z])[ap]\.?m\.?(?![a-z])/gi, '$1 ')
+      .replace(/\s+/g, ' ')
+      .trim();
+  }
   let h: number;
   let mi: number;
   const colon = /(?:^|[\sT])(\d{1,2}):(\d{2})(?::\d{2})?(?=$|\s)/.exec(s);
@@ -53,6 +64,11 @@ export function parseTime(input: string): string | null {
     if (!kanji) return null;
     h = Number(kanji[1]);
     mi = kanji[3] ? 30 : kanji[2] ? Number(kanji[2]) : 0;
+  }
+  if (meridiem !== null) {
+    if (h < 1 || h > 12) return null;
+    if (meridiem === 'pm' && h < 12) h += 12;
+    if (meridiem === 'am' && h === 12) h = 0;
   }
   if (h < 0 || h > 23 || mi < 0 || mi > 59) return null;
   return pad2(h) + ':' + pad2(mi);

@@ -86,3 +86,5 @@ export function markOnce(cache: KeyValueCache, key: string, ttlSeconds: number):
 export const FLAG_FORM_SYNC = 'flag:formsync';
 /** 定期実行の「全体処理」を最後に行った時刻。 */
 export const KEY_LAST_FULL_RUN = 'sched:lastfull';
+/** 定期実行が動いている間だけ立てる印（次の定期実行が重なって始まらないようにする）。 */
+export const KEY_SCHEDULER_BUSY = 'sched:busy';

@@ -118,6 +118,22 @@ export function refreshFromForm(ctx: Context, events: CommunityEvent[]): void {
 }
 
 /**
+ * 「イベント」シートに入力不備のある行があるときの警告文（無ければ空文字）。
+ * 不備のある行は案内されないので、管理者が LINE で開催予定を見たときに気づけるようにする。
+ */
+export function eventProblemWarning(ctx: Context): string {
+  const count = ctx.store.events.all().filter((e) => e.problems.length > 0).length;
+  return count === 0 ? '' : ctx.msg.t('admin.eventProblems', { count });
+}
+
+/** 管理者にだけ、入力不備の警告を添える。 */
+function withAdminWarning(ctx: Context, member: Member, views: View[]): View[] {
+  if (member.role !== 'admin') return views;
+  const warning = eventProblemWarning(ctx);
+  return warning === '' ? views : views.concat([textView(warning)]);
+}
+
+/**
  * 表示するイベントのフォームがまだ用意されていなければ、次の定期実行で用意するよう依頼する。
  * フォームの作成は数秒かかるので、LINE への応答の中では行わない。
  */
@@ -129,12 +145,12 @@ function requestMissingForms(ctx: Context, events: CommunityEvent[]): void {
 export function showNext(ctx: Context, member: Member, replyToken: string | undefined): void {
   const next = upcomingEvents(ctx)[0];
   if (!next) {
-    ctx.reply(replyToken, [textView(ctx.msg.t('event.none'))], ctx.memberMenu(member));
+    ctx.reply(replyToken, withAdminWarning(ctx, member, [textView(ctx.msg.t('event.none'))]), ctx.memberMenu(member));
     return;
   }
   refreshFromForm(ctx, [next]);
   const card = buildEventCard(ctx, next, { headingKey: 'event.heading.next', member });
-  ctx.reply(replyToken, [{ kind: 'card', card }], ctx.memberMenu(member));
+  ctx.reply(replyToken, withAdminWarning(ctx, member, [{ kind: 'card', card }]), ctx.memberMenu(member));
   requestMissingForms(ctx, [next]);
 }
 
@@ -142,7 +158,7 @@ export function showNext(ctx: Context, member: Member, replyToken: string | unde
 export function showList(ctx: Context, member: Member, replyToken: string | undefined): void {
   const events = upcomingEvents(ctx).slice(0, ctx.settings.upcomingMax);
   if (events.length === 0) {
-    ctx.reply(replyToken, [textView(ctx.msg.t('event.none'))], ctx.memberMenu(member));
+    ctx.reply(replyToken, withAdminWarning(ctx, member, [textView(ctx.msg.t('event.none'))]), ctx.memberMenu(member));
     return;
   }
   refreshFromForm(ctx, events.slice(0, 2));
@@ -150,7 +166,7 @@ export function showList(ctx: Context, member: Member, replyToken: string | unde
     buildEventCard(ctx, e, { headingKey: i === 0 ? 'event.heading.next' : 'event.heading.upcoming', member }),
   );
   const view: View = cards.length === 1 ? { kind: 'card', card: cards[0] as Card } : { kind: 'carousel', cards };
-  ctx.reply(replyToken, [view], ctx.memberMenu(member));
+  ctx.reply(replyToken, withAdminWarning(ctx, member, [view]), ctx.memberMenu(member));
   requestMissingForms(ctx, events);
 }
 
@@ -170,21 +186,29 @@ export function showEvent(ctx: Context, member: Member, replyToken: string | und
 
 /**
  * シートに手入力された行（イベントID が空）に ID を振る。
- * 状態・作成日時が空なら、あわせて「公開」・現在時刻を書き込む。
+ *
+ * ID が空の行は「新しい開催予定」なので、フォームや送信の記録などシステムが書く列は空にする。
+ * 既存の行をコピーして次回の予定を作ると、これらの列も一緒にコピーされてしまうためである
+ * （残したままだと、前回のフォームへ回答が送られたり、案内済みとして扱われたりする）。
  */
 export function ensureEventIds(ctx: Context): number {
   const needs = (e: CommunityEvent): boolean => e.id === '' && e.problems.length === 0;
   if (!ctx.store.events.all().some(needs)) return 0;
   return ctx.store.transaction(() => {
-    const all = ctx.store.events.all();
-    const ids = all.map((e) => e.id);
     let assigned = 0;
-    for (const e of all) {
+    for (const e of ctx.store.events.all()) {
       if (!needs(e)) continue;
-      e.id = ctx.store.nextId('E', ids);
-      ids.push(e.id);
       const stamp = ctx.stamp();
-      if (e.createdAt === '') e.createdAt = stamp;
+      e.id = ctx.store.nextEventId();
+      e.formId = '';
+      e.formUrl = '';
+      e.formEditUrl = '';
+      e.formPrefill = '';
+      e.announcedAt = '';
+      e.sentMarks = '';
+      e.formPulledAt = '';
+      e.formClosed = false;
+      e.createdAt = stamp;
       e.updatedAt = stamp;
       ctx.store.events.save(e);
       assigned += 1;

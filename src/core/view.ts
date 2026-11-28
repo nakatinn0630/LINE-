@@ -47,8 +47,8 @@ export interface Card {
   /** 本文の下に表示する補足（「あなたの回答: 出席」など）。 */
   notes: string[];
   buttons: CardButton[];
-  /** テキスト表示で複数のカードを並べるとき、このカードを代表させる操作。 */
-  compact?: LineAction;
+  /** テキスト表示で複数のカードを並べるとき、このカードの操作として出すボタン。 */
+  compact?: LineAction | LineAction[];
 }
 
 export type View =
@@ -215,7 +215,8 @@ export function renderViews(views: View[], menu: LineAction[], options: RenderOp
       quick = quick.concat(first.buttons.map((b) => b.action));
     } else {
       for (const c of cards) {
-        if (c.compact) quick.push(c.compact);
+        if (Array.isArray(c.compact)) quick = quick.concat(c.compact);
+        else if (c.compact) quick.push(c.compact);
       }
     }
   }

@@ -17,6 +17,8 @@ export type TableId = 'settings' | 'messages' | 'events' | 'members' | 'invites'
 export interface TableBackend {
   /** 見出し行を含む全行を返す（[0] が見出し行）。 */
   read(table: TableId): string[][];
+  /** キャッシュを持つ実装で、キャッシュを通さずに最新の内容を読む（無ければ read と同じ）。 */
+  readFresh?(table: TableId): string[][];
   /** 末尾に行を追加する。排他ロックの中から呼ぶこと。 */
   append(table: TableId, rows: string[][]): void;
   /**

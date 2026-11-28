@@ -117,6 +117,7 @@
 | `invite.shareTextNoUrl` | {community}にご招待します。<br><br>1. 公式LINEを友だち追加<br>2. トーク画面で紹介コード「{code}」を送信<br><br>有効期限: {expires} |
 | `rename.ask` | 新しいお名前を送信してください（{max}文字以内）。 |
 | `rename.done` | お名前を「{name}」に変更しました。 |
+| `admin.eventProblems` | ⚠「イベント」シートに入力の不備が {count} 件あり、その行は案内されていません。スプレッドシートのメニュー「LINE出欠」→「設定とイベントを点検」で確認してください。 |
 | `admin.summary.heading` | 【出欠集計】{when} {title} |
 | `admin.summary.total` | 有効メンバー {members}名 / 回答 {answered}名 / 未回答 {unanswered}名 |
 | `admin.summary.group` | ▼{choice} {count}名 |

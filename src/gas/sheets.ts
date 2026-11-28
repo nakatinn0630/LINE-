@@ -21,7 +21,12 @@ import { TABLES } from '../core/schema';
 type Spreadsheet = GoogleAppsScript.Spreadsheet.Spreadsheet;
 type Sheet = GoogleAppsScript.Spreadsheet.Sheet;
 
-/** セルの値を文字列にする。日付・時刻のセルは "yyyy-MM-dd HH:mm:ss" にそろえる。 */
+/**
+ * セルの値を文字列にする。日付型のセルは、中身に応じて次の表記にする。
+ *   日付だけ（時刻が 0:00）      → "yyyy-MM-dd"   … 「回答期限 2026-12-07」を 0:00 ではなく「その日いっぱい」と解釈できるように
+ *   時刻だけ（日付が 1899-12-30）→ "HH:mm:ss"     … スプレッドシートは時刻だけの値をこの日付で表す
+ *   日付と時刻                   → "yyyy-MM-dd HH:mm:ss"
+ */
 export function cellToString(value: unknown, timeZone: string): string {
   if (value === null || value === undefined) return '';
   if (typeof value === 'string') return value;
@@ -30,7 +35,10 @@ export function cellToString(value: unknown, timeZone: string): string {
   if (Object.prototype.toString.call(value) === '[object Date]') {
     const date = value as GoogleAppsScript.Base.Date;
     if (isNaN(date.getTime())) return '';
-    return Utilities.formatDate(date, timeZone, 'yyyy-MM-dd HH:mm:ss');
+    const text = Utilities.formatDate(date, timeZone, 'yyyy-MM-dd HH:mm:ss');
+    if (text.slice(0, 10) === '1899-12-30') return text.slice(11);
+    if (text.slice(11) === '00:00:00') return text.slice(0, 10);
+    return text;
   }
   return String(value);
 }
@@ -139,6 +147,11 @@ export class CachedTables implements TableBackend {
     const json = JSON.stringify(data);
     if (json.length <= CONFIG_CACHE_MAX_CHARS) this.cache.put(key, json, CONFIG_CACHE_SECONDS);
     return data;
+  }
+
+  readFresh(table: TableId): string[][] {
+    if (this.cacheable(table)) this.cache.remove(configCacheKey(table));
+    return this.inner.read(table);
   }
 
   append(table: TableId, rows: string[][]): void {

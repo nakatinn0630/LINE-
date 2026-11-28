@@ -386,12 +386,16 @@ function verifyWebhook(client: LineClient, url: string): string[] {
   return lines;
 }
 
-/** LINE に Webhook URL を設定し、LINE からの疎通確認の結果を文章にして返す。 */
-function applyWebhook(runtime: Runtime, webAppUrl: string, key: string): string[] {
+/**
+ * LINE に Webhook URL を設定し、LINE からの疎通確認の結果を文章にして返す。
+ * onAccepted は、LINE が URL を受け付けた直後（疎通確認の前）に呼ばれる。
+ */
+function applyWebhook(runtime: Runtime, webAppUrl: string, key: string, onAccepted: () => void = () => undefined): string[] {
   const client = lineClient(runtime);
   const url = webhookUrlWithKey(webAppUrl, key);
   let lines: string[] = [];
   client.setWebhookEndpoint(url);
+  onAccepted();
   lines.push('LINE に Webhook URL を設定しました。');
   try {
     // 登録の反映を待たずに確かめられるよう、確認する URL を明示する
@@ -450,13 +454,20 @@ export function menuRotateWebhookKey(): void {
     if (!confirm('Webhook の鍵を再発行', '新しい鍵を発行し、LINE の Webhook URL を更新します。よろしいですか？')) return;
     const store = PropertiesService.getScriptProperties();
     const key = new GasRandom().hex(16);
-    store.setProperty(PROP.webhookKey, key);
     const webAppUrl = store.getProperty(PROP.webAppUrl);
     if (!webAppUrl || !store.getProperty(PROP.accessToken)) {
-      notify('Webhook の鍵を再発行', ['鍵を再発行しました。続けて「③ Webhook URL を LINE に設定」を実行してください。']);
+      // LINE 側を更新できないので、新しい鍵だけ保存する（③ を実行するまで Webhook は届かない）
+      store.setProperty(PROP.webhookKey, key);
+      notify('Webhook の鍵を再発行', [
+        '鍵を再発行しました。',
+        '⚠ このままでは LINE からのメッセージが届きません。続けて「③ Webhook URL を LINE に設定」を実行してください。',
+      ]);
       return;
     }
-    notify('Webhook の鍵を再発行', ['鍵を再発行しました。'].concat(applyWebhook(runtime, webAppUrl, key)));
+    // 新しい鍵は、LINE が新しい URL を受け付けてから保存する。
+    // 先に保存すると、LINE の更新に失敗したときに古い URL のメッセージがすべて捨てられてしまう
+    const lines = applyWebhook(runtime, webAppUrl, key, () => store.setProperty(PROP.webhookKey, key));
+    notify('Webhook の鍵を再発行', ['鍵を再発行しました。'].concat(lines));
   });
 }
 
