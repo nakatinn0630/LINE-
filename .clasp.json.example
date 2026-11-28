@@ -1,0 +1,4 @@
+{
+  "scriptId": "ここに Apps Script のスクリプト ID を入れて .clasp.json という名前で保存します",
+  "rootDir": "dist"
+}

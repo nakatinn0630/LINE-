@@ -1,0 +1,6 @@
+node_modules/
+# clasp の設定（スクリプト ID）と認証情報はコミットしない
+.clasp.json
+.clasprc.json
+*.log
+.DS_Store

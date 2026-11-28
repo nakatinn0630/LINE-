@@ -1,0 +1,10 @@
+{
+  "//": "テスト・シミュレータ・ビルドスクリプト（Node 上で動くコード）",
+  "extends": "./tsconfig.base.json",
+  "compilerOptions": {
+    "target": "es2022",
+    "lib": ["es2022"],
+    "types": ["node"]
+  },
+  "include": ["src/core/**/*.ts", "src/node/**/*.ts", "test/**/*.ts", "vitest.config.ts"]
+}
