@@ -1,0 +1,27 @@
+{
+  "name": "line-attendance",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "紹介制コミュニティ向け：LINEで次回開催と出欠を確認し、Googleフォームへ出力する汎用システム（Google Apps Script）",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "docs": "tsx src/node/docgen.ts",
+    "typecheck": "tsc -p tsconfig.core.json && tsc -p tsconfig.gas.json && tsc -p tsconfig.node.json",
+    "test": "npm run build && vitest run",
+    "check": "npm run typecheck && npm test",
+    "simulate": "tsx src/node/simulator.ts"
+  },
+  "devDependencies": {
+    "@types/google-apps-script": "2.0.18",
+    "@types/node": "22.20.7",
+    "acorn": "8.19.0",
+    "esbuild": "0.28.2",
+    "tsx": "4.23.15",
+    "typescript": "7.0.2",
+    "vitest": "5.1.2"
+  }
+}

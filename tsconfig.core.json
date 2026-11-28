@@ -1,0 +1,5 @@
+{
+  "//": "コアが Apps Script にも Node にも依存していないことを検査する（types を空にしている）",
+  "extends": "./tsconfig.base.json",
+  "include": ["src/core/**/*.ts"]
+}
